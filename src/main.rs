@@ -133,6 +133,10 @@ static mut AUDIO_STREAM: Option<Stream> = None;
 static AUTO_RETURN: AtomicBool = AtomicBool::new(false);
 static mut AUTO_RETURN_ITEM: *mut Object = std::ptr::null_mut();
 
+// Language mode: 0 = English, 1 = Spanish, 2 = Bilingual (auto-detect)
+static LANGUAGE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static mut LANGUAGE_ITEM: *mut Object = std::ptr::null_mut();
+
 fn read_config_file(name: &str) -> Option<String> {
     let home = env::var_os("HOME")?;
     let path = std::path::Path::new(&home).join(".config").join("dileque").join(name);
@@ -212,7 +216,12 @@ fn transcribe_local(
     }).ok()?;
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_language(None);
+    let lang = match LANGUAGE_MODE.load(Ordering::SeqCst) {
+        1 => Some("es"),
+        2 => None, // auto-detect
+        _ => Some("en"),
+    };
+    params.set_language(lang);
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -458,6 +467,26 @@ extern "C" fn toggle_auto_return(_this: &Object, _cmd: Sel, _sender: id) {
     }
 }
 
+extern "C" fn toggle_bilingual(_this: &Object, _cmd: Sel, _sender: id) {
+    let current = LANGUAGE_MODE.load(Ordering::SeqCst);
+    let new_val = if current == 2 { 0 } else { 2 };
+    LANGUAGE_MODE.store(new_val, Ordering::SeqCst);
+    unsafe {
+        if !LANGUAGE_ITEM.is_null() {
+            let state: i64 = if new_val == 2 { 1 } else { 0 };
+            let _: () = msg_send![LANGUAGE_ITEM as id, setState: state];
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home).join(".config").join("dileque").join("language");
+        if new_val == 2 {
+            let _ = std::fs::write(&path, "2");
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
     if let Some(home) = env::var_os("HOME") {
         let path = std::path::Path::new(&home)
@@ -481,6 +510,10 @@ fn register_menu_handler_class() {
             toggle_auto_return as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
+            sel!(toggleBilingual:),
+            toggle_bilingual as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
             sel!(editKeywords:),
             edit_keywords as extern "C" fn(&Object, Sel, id),
         );
@@ -495,7 +528,7 @@ unsafe fn create_status_item() {
     let status_item: id = msg_send![status_bar, statusItemWithLength: -1.0_f64];
     let _: () = msg_send![status_item, retain];
     STATUS_ITEM = status_item as *mut Object;
-    let title = NSString::alloc(nil).init_str("👂");
+    let title = NSString::alloc(nil).init_str("🟠");
     let button: id = msg_send![status_item, button];
     let _: () = msg_send![button, setTitle: title];
     let menu: id = NSMenu::new(nil);
@@ -514,6 +547,17 @@ unsafe fn create_status_item() {
     }
     AUTO_RETURN_ITEM = auto_return_item as *mut Object;
     let _: () = msg_send![menu, addItem: auto_return_item];
+
+    // Bilingual toggle
+    let bilingual_title = NSString::alloc(nil).init_str("Bilingual");
+    let language_item: id = msg_send![class!(NSMenuItem), alloc];
+    let language_item: id = msg_send![language_item, initWithTitle: bilingual_title action: sel!(toggleBilingual:) keyEquivalent: empty_key];
+    let _: () = msg_send![language_item, setTarget: handler];
+    if LANGUAGE_MODE.load(Ordering::SeqCst) == 2 {
+        let _: () = msg_send![language_item, setState: 1_i64];
+    }
+    LANGUAGE_ITEM = language_item as *mut Object;
+    let _: () = msg_send![menu, addItem: language_item];
 
     // Edit Keywords
     let keywords_title = NSString::alloc(nil).init_str("Edit Keywords…");
@@ -541,7 +585,7 @@ fn update_status_icon(recording: bool) {
         if STATUS_ITEM.is_null() {
             return;
         }
-        let title = if recording { "🟠" } else { "👂" };
+        let title = if recording { "🔴" } else { "🟠" };
         let title_str = NSString::alloc(nil).init_str(title);
         let button: id = msg_send![STATUS_ITEM as id, button];
         let _: () = msg_send![button, setTitle: title_str];
@@ -662,6 +706,15 @@ fn main() {
     // Load auto-return preference
     if read_config_file("auto_return").map_or(false, |v| v == "1") {
         AUTO_RETURN.store(true, Ordering::SeqCst);
+    }
+
+    // Load language preference (0=English, 1=Spanish, 2=Bilingual)
+    if let Some(val) = read_config_file("language") {
+        if let Ok(mode) = val.parse::<u8>() {
+            if mode <= 2 {
+                LANGUAGE_MODE.store(mode, Ordering::SeqCst);
+            }
+        }
     }
 
     // Load custom keywords for transcription accuracy
