@@ -8,7 +8,7 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 
 ## How it works
 
-- **Hold Fn** and speak — the 👂 icon turns 🟠 while recording
+- **Hold Fn** and speak — the 🟠 icon turns 🔴 while recording
 - **Release Fn** — audio is transcribed locally and pasted into the active text field
 - Microphone is only active while you hold the key (yellow macOS mic indicator confirms this)
 - Supports English and Spanish (auto-detected)
@@ -73,7 +73,7 @@ Go to **System Settings > Privacy & Security** and grant the following:
 
 ## Menu bar options
 
-Click the 👂 icon in the menu bar to access:
+Click the 🟠 icon in the menu bar to access:
 
 - **Press Return after paste** — automatically presses Return after pasting (useful for chat apps)
 - **Edit Keywords...** — add custom vocabulary to improve transcription accuracy
