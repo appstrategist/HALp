@@ -1,0 +1,25 @@
+[package]
+name = "heardemsay"
+version = "0.5.0"
+edition = "2021"
+description = "Hold Fn key, speak, paste transcribed text — local Whisper transcription"
+license = "GPL-3.0"
+
+[dependencies]
+# macOS bindings
+cocoa = "0.26"
+objc = "0.2"
+core-foundation = "0.10"
+core-graphics = "0.24"
+
+# Audio
+cpal = "0.15"
+
+# Clipboard
+arboard = "3.4"
+
+# Local transcription (whisper.cpp bindings)
+whisper-rs = { version = "0.14", features = ["metal"] }
+
+# Timestamps for error logging
+chrono = "0.4"
