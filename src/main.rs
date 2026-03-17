@@ -1,9 +1,9 @@
-//! HeardEmSay - Hold Fn key, speak, paste transcribed text
+//! Dileque - Hold Fn key, speak, paste transcribed text
 //!
 //! Uses local Whisper (large-v3-turbo) for transcription via whisper.cpp.
 //! No cloud APIs, no API keys, no costs.
 //!
-//! Config files (~/.config/heardemsay/):
+//! Config files (~/.config/dileque/):
 //!   auto_return  - Auto-press Return after paste ("1" to enable)
 //!   keywords     - Custom vocabulary (one per line)
 //!   models/ggml-large-v3-turbo.bin - Whisper model file
@@ -135,7 +135,7 @@ static mut AUTO_RETURN_ITEM: *mut Object = std::ptr::null_mut();
 
 fn read_config_file(name: &str) -> Option<String> {
     let home = env::var_os("HOME")?;
-    let path = std::path::Path::new(&home).join(".config").join("heardemsay").join(name);
+    let path = std::path::Path::new(&home).join(".config").join("dileque").join(name);
     let key = std::fs::read_to_string(&path).ok()?;
     let key = key.trim();
     if key.is_empty() { None } else { Some(key.to_string()) }
@@ -143,13 +143,13 @@ fn read_config_file(name: &str) -> Option<String> {
 
 fn log_error(msg: &str) {
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("heardemsay").join("error.log");
+        let path = std::path::Path::new(&home).join(".config").join("dileque").join("error.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(f, "[{}] {}", now, msg);
         }
     }
-    eprintln!("[heardemsay] {}", msg);
+    eprintln!("[dileque] {}", msg);
 }
 
 fn show_notification(msg: &str) {
@@ -157,7 +157,7 @@ fn show_notification(msg: &str) {
         let _pool = NSAutoreleasePool::new(nil);
         let center: id = msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
         let notification: id = msg_send![class!(NSUserNotification), new];
-        let title = NSString::alloc(nil).init_str("HeardEmSay");
+        let title = NSString::alloc(nil).init_str("Dileque");
         let body = NSString::alloc(nil).init_str(msg);
         let _: () = msg_send![notification, setTitle: title];
         let _: () = msg_send![notification, setInformativeText: body];
@@ -172,7 +172,7 @@ fn show_notification(msg: &str) {
 fn get_model_path() -> Option<std::path::PathBuf> {
     let home = env::var_os("HOME")?;
     let path = std::path::Path::new(&home)
-        .join(".config/heardemsay/models/ggml-large-v3-turbo.bin");
+        .join(".config/dileque/models/ggml-large-v3-turbo.bin");
     if path.exists() { Some(path) } else { None }
 }
 
@@ -420,8 +420,8 @@ fn check_input_monitoring_permission() -> bool {
         }
         show_alert(
             "Input Monitoring Required",
-            "HeardEmSay needs Input Monitoring permission to detect the Fn key.\n\n\
-             Please grant access in System Settings → Privacy & Security → Input Monitoring, then relaunch HeardEmSay.",
+            "Dileque needs Input Monitoring permission to detect the Fn key.\n\n\
+             Please grant access in System Settings → Privacy & Security → Input Monitoring, then relaunch Dileque.",
         );
         false
     }
@@ -449,7 +449,7 @@ extern "C" fn toggle_auto_return(_this: &Object, _cmd: Sel, _sender: id) {
         }
     }
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("heardemsay").join("auto_return");
+        let path = std::path::Path::new(&home).join(".config").join("dileque").join("auto_return");
         if new_val {
             let _ = std::fs::write(&path, "1");
         } else {
@@ -462,7 +462,7 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
     if let Some(home) = env::var_os("HOME") {
         let path = std::path::Path::new(&home)
             .join(".config")
-            .join("heardemsay")
+            .join("dileque")
             .join("keywords");
         if !path.exists() {
             let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -474,7 +474,7 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
 
 fn register_menu_handler_class() {
     let superclass = Class::get("NSObject").unwrap();
-    let mut decl = ClassDecl::new("HeardEmSayMenuHandler", superclass).unwrap();
+    let mut decl = ClassDecl::new("DilequeMenuHandler", superclass).unwrap();
     unsafe {
         decl.add_method(
             sel!(toggleAutoReturn:),
@@ -501,7 +501,7 @@ unsafe fn create_status_item() {
     let menu: id = NSMenu::new(nil);
 
     // Auto Return toggle
-    let handler_class = Class::get("HeardEmSayMenuHandler").unwrap();
+    let handler_class = Class::get("DilequeMenuHandler").unwrap();
     let handler: id = msg_send![handler_class, new];
     let _: () = msg_send![handler, retain];
     let auto_return_title = NSString::alloc(nil).init_str("Press Return after paste");
@@ -527,7 +527,7 @@ unsafe fn create_status_item() {
     let _: () = msg_send![menu, addItem: separator];
 
     // Quit
-    let quit_title = NSString::alloc(nil).init_str("Quit HeardEmSay");
+    let quit_title = NSString::alloc(nil).init_str("Quit Dileque");
     let quit_key = NSString::alloc(nil).init_str("q");
     let quit_item: id = msg_send![class!(NSMenuItem), alloc];
     let quit_item: id = msg_send![quit_item, initWithTitle: quit_title action: sel!(terminate:) keyEquivalent: quit_key];
@@ -646,8 +646,8 @@ fn main() {
             show_alert(
                 "Whisper model not found",
                 "Please download the model file:\n\n\
-                 mkdir -p ~/.config/heardemsay/models\n\
-                 curl -L -o ~/.config/heardemsay/models/ggml-large-v3-turbo.bin \\\n\
+                 mkdir -p ~/.config/dileque/models\n\
+                 curl -L -o ~/.config/dileque/models/ggml-large-v3-turbo.bin \\\n\
                    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin\n\n\
                  The model is approximately 1.5 GB."
             );
