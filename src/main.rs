@@ -137,6 +137,11 @@ static mut AUTO_RETURN_ITEM: *mut Object = std::ptr::null_mut();
 static LANGUAGE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static mut LANGUAGE_ITEM: *mut Object = std::ptr::null_mut();
 
+// Overlay: highlight focused text field (on by default)
+static HIGHLIGHT_MODE: AtomicBool = AtomicBool::new(true);
+static mut HIGHLIGHT_ITEM: *mut Object = std::ptr::null_mut();
+static mut OVERLAY_WINDOW: *mut Object = std::ptr::null_mut();
+
 fn read_config_file(name: &str) -> Option<String> {
     let home = env::var_os("HOME")?;
     let path = std::path::Path::new(&home).join(".config").join("dileque").join(name);
@@ -255,7 +260,22 @@ fn transcribe_local(
     }
 
     let text = transcript.trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    if text.is_empty() { return None; }
+
+    // Fix common misspellings of "Dileque"
+    let text = text
+        .replace("Deleke", "Dileque")
+        .replace("deleke", "Dileque")
+        .replace("DELEKE", "Dileque")
+        .replace("Dileke", "Dileque")
+        .replace("dileke", "Dileque")
+        .replace("DILEKE", "Dileque")
+        .replace("Delicke", "Dileque")
+        .replace("delicke", "Dileque")
+        .replace("Dileky", "Dileque")
+        .replace("dileky", "Dileque");
+
+    Some(text)
 }
 
 /// Simple linear resampling
@@ -305,6 +325,204 @@ fn enhance_audio(samples: &[f32], sample_rate: u32) -> Vec<f32> {
         filtered.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect()
     } else {
         filtered.iter().map(|&s| s.clamp(-1.0, 1.0)).collect()
+    }
+}
+
+// ============================================================================
+// Recording overlay (visible in full-screen mode)
+// ============================================================================
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> bool;
+}
+
+const AX_VALUE_TYPE_CGPOINT: u32 = 1;
+const AX_VALUE_TYPE_CGSIZE: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+fn cfstr(s: &str) -> *const c_void {
+    use core_foundation::base::TCFType;
+    let cf = core_foundation::string::CFString::new(s);
+    let ptr = cf.as_concrete_TypeRef() as *const c_void;
+    unsafe { core_foundation::base::CFRetain(ptr) };
+    ptr
+}
+
+fn get_focused_element_frame() -> Option<(f64, f64, f64, f64)> {
+    unsafe {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+
+        let attr = cfstr("AXFocusedUIElement");
+        let mut focused: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(system, attr, &mut focused);
+        core_foundation::base::CFRelease(attr);
+        core_foundation::base::CFRelease(system);
+        if err != 0 || focused.is_null() {
+            return None;
+        }
+
+        // Get position
+        let pos_attr = cfstr("AXPosition");
+        let mut pos_value: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(focused, pos_attr, &mut pos_value);
+        core_foundation::base::CFRelease(pos_attr);
+        if err != 0 || pos_value.is_null() {
+            core_foundation::base::CFRelease(focused);
+            return None;
+        }
+
+        let mut point = CGPoint { x: 0.0, y: 0.0 };
+        if !AXValueGetValue(pos_value, AX_VALUE_TYPE_CGPOINT, &mut point as *mut _ as *mut c_void) {
+            core_foundation::base::CFRelease(pos_value);
+            core_foundation::base::CFRelease(focused);
+            return None;
+        }
+        core_foundation::base::CFRelease(pos_value);
+
+        // Get size
+        let size_attr = cfstr("AXSize");
+        let mut size_value: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(focused, size_attr, &mut size_value);
+        core_foundation::base::CFRelease(size_attr);
+        if err != 0 || size_value.is_null() {
+            core_foundation::base::CFRelease(focused);
+            return None;
+        }
+
+        let mut size = CGSize { width: 0.0, height: 0.0 };
+        if !AXValueGetValue(size_value, AX_VALUE_TYPE_CGSIZE, &mut size as *mut _ as *mut c_void) {
+            core_foundation::base::CFRelease(size_value);
+            core_foundation::base::CFRelease(focused);
+            return None;
+        }
+        core_foundation::base::CFRelease(size_value);
+        core_foundation::base::CFRelease(focused);
+
+        if size.width < 5.0 || size.height < 5.0 {
+            return None;
+        }
+
+        Some((point.x, point.y, size.width, size.height))
+    }
+}
+
+unsafe fn create_overlay_window() {
+    // Register custom view class that draws an orange border
+    let superclass = Class::get("NSView").unwrap();
+    if Class::get("DilequeOverlayView").is_none() {
+        let mut decl = ClassDecl::new("DilequeOverlayView", superclass).unwrap();
+        extern "C" fn draw_rect(_this: &Object, _cmd: Sel, _rect: cocoa::foundation::NSRect) {
+            unsafe {
+                let _this_id: id = _this as *const _ as id;
+                let bounds: cocoa::foundation::NSRect = msg_send![_this_id, bounds];
+                let color: id = msg_send![class!(NSColor), colorWithSRGBRed:1.0_f64 green:0.55_f64 blue:0.0_f64 alpha:0.8_f64];
+                let _: () = msg_send![color, setStroke];
+                let path: id = msg_send![class!(NSBezierPath), bezierPathWithRoundedRect:bounds xRadius:4.0_f64 yRadius:4.0_f64];
+                let _: () = msg_send![path, setLineWidth: 3.0_f64];
+                let _: () = msg_send![path, stroke];
+            }
+        }
+        decl.add_method(
+            sel!(drawRect:),
+            draw_rect as extern "C" fn(&Object, Sel, cocoa::foundation::NSRect),
+        );
+        decl.register();
+    }
+
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(100.0, 30.0),
+    );
+
+    // NSWindowStyleMaskBorderless = 0
+    let window: id = msg_send![class!(NSWindow), alloc];
+    let window: id = msg_send![window, initWithContentRect:frame styleMask:0_u64 backing:2_u64 defer:0_i8];
+    let _: () = msg_send![window, setOpaque: false];
+    let clear_color: id = msg_send![class!(NSColor), clearColor];
+    let _: () = msg_send![window, setBackgroundColor: clear_color];
+    // Level above screen saver (visible in full-screen)
+    let _: () = msg_send![window, setLevel: 2001_i64];
+    let _: () = msg_send![window, setIgnoresMouseEvents: true];
+    // Appear on all spaces including full-screen
+    // NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary
+    let _: () = msg_send![window, setCollectionBehavior: (1_u64 | 256_u64)];
+    let _: () = msg_send![window, setHasShadow: false];
+
+    let view_class = Class::get("DilequeOverlayView").unwrap();
+    let view: id = msg_send![view_class, alloc];
+    let view: id = msg_send![view, initWithFrame: frame];
+    let _: () = msg_send![window, setContentView: view];
+    let _: () = msg_send![window, retain];
+
+    OVERLAY_WINDOW = window as *mut Object;
+}
+
+fn show_overlay(recording: bool) {
+    unsafe {
+        if OVERLAY_WINDOW.is_null() {
+            return;
+        }
+        let window = OVERLAY_WINDOW as id;
+
+        if recording {
+            if HIGHLIGHT_MODE.load(Ordering::SeqCst) {
+                // Try to highlight focused text field
+                if let Some((x, y, w, h)) = get_focused_element_frame() {
+                    // Convert screen coordinates (top-left origin) to NSWindow coords (bottom-left)
+                    let screen: id = msg_send![class!(NSScreen), mainScreen];
+                    let screen_frame: cocoa::foundation::NSRect = msg_send![screen, frame];
+                    let ns_y = screen_frame.size.height - y - h;
+
+                    let padding = 3.0;
+                    let frame = cocoa::foundation::NSRect::new(
+                        cocoa::foundation::NSPoint::new(x - padding, ns_y - padding),
+                        cocoa::foundation::NSSize::new(w + padding * 2.0, h + padding * 2.0),
+                    );
+                    let _: () = msg_send![window, setFrame:frame display:true];
+                    let _: () = msg_send![window, orderFrontRegardless];
+                    return;
+                }
+            }
+            // Fallback: small dot in top-right corner
+            let screen: id = msg_send![class!(NSScreen), mainScreen];
+            let screen_frame: cocoa::foundation::NSRect = msg_send![screen, frame];
+            let dot_size = 20.0;
+            let margin = 40.0;
+            let frame = cocoa::foundation::NSRect::new(
+                cocoa::foundation::NSPoint::new(
+                    screen_frame.size.width - dot_size - margin,
+                    screen_frame.size.height - dot_size - margin,
+                ),
+                cocoa::foundation::NSSize::new(dot_size, dot_size),
+            );
+            let _: () = msg_send![window, setFrame:frame display:true];
+            let _: () = msg_send![window, orderFrontRegardless];
+        } else {
+            let _: () = msg_send![window, orderOut: nil];
+        }
     }
 }
 
@@ -487,6 +705,25 @@ extern "C" fn toggle_bilingual(_this: &Object, _cmd: Sel, _sender: id) {
     }
 }
 
+extern "C" fn toggle_highlight(_this: &Object, _cmd: Sel, _sender: id) {
+    let new_val = !HIGHLIGHT_MODE.load(Ordering::SeqCst);
+    HIGHLIGHT_MODE.store(new_val, Ordering::SeqCst);
+    unsafe {
+        if !HIGHLIGHT_ITEM.is_null() {
+            let state: i64 = if new_val { 1 } else { 0 };
+            let _: () = msg_send![HIGHLIGHT_ITEM as id, setState: state];
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home).join(".config").join("dileque").join("highlight");
+        if new_val {
+            let _ = std::fs::remove_file(&path); // default is on, so remove to reset
+        } else {
+            let _ = std::fs::write(&path, "0");
+        }
+    }
+}
+
 extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
     if let Some(home) = env::var_os("HOME") {
         let path = std::path::Path::new(&home)
@@ -512,6 +749,10 @@ fn register_menu_handler_class() {
         decl.add_method(
             sel!(toggleBilingual:),
             toggle_bilingual as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleHighlight:),
+            toggle_highlight as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
             sel!(editKeywords:),
@@ -559,6 +800,17 @@ unsafe fn create_status_item() {
     LANGUAGE_ITEM = language_item as *mut Object;
     let _: () = msg_send![menu, addItem: language_item];
 
+    // Highlight text field toggle
+    let highlight_title = NSString::alloc(nil).init_str("Highlight text field");
+    let highlight_item: id = msg_send![class!(NSMenuItem), alloc];
+    let highlight_item: id = msg_send![highlight_item, initWithTitle: highlight_title action: sel!(toggleHighlight:) keyEquivalent: empty_key];
+    let _: () = msg_send![highlight_item, setTarget: handler];
+    if HIGHLIGHT_MODE.load(Ordering::SeqCst) {
+        let _: () = msg_send![highlight_item, setState: 1_i64];
+    }
+    HIGHLIGHT_ITEM = highlight_item as *mut Object;
+    let _: () = msg_send![menu, addItem: highlight_item];
+
     // Edit Keywords
     let keywords_title = NSString::alloc(nil).init_str("Edit Keywords…");
     let keywords_item: id = msg_send![class!(NSMenuItem), alloc];
@@ -590,6 +842,7 @@ fn update_status_icon(recording: bool) {
         let button: id = msg_send![STATUS_ITEM as id, button];
         let _: () = msg_send![button, setTitle: title_str];
     }
+    show_overlay(recording);
 }
 
 fn run_event_tap(state: Arc<AppState>) {
@@ -708,6 +961,11 @@ fn main() {
         AUTO_RETURN.store(true, Ordering::SeqCst);
     }
 
+    // Load highlight preference (on by default, "0" disables)
+    if read_config_file("highlight").map_or(false, |v| v == "0") {
+        HIGHLIGHT_MODE.store(false, Ordering::SeqCst);
+    }
+
     // Load language preference (0=English, 1=Spanish, 2=Bilingual)
     if let Some(val) = read_config_file("language") {
         if let Ok(mode) = val.parse::<u8>() {
@@ -749,6 +1007,7 @@ fn main() {
         let _pool = NSAutoreleasePool::new(nil);
         let app = NSApp();
         app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
+        create_overlay_window();
         create_status_item();
     }
 
