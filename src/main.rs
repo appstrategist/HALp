@@ -143,21 +143,23 @@ static HIGHLIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static mut HIGHLIGHT_ITEM: *mut Object = std::ptr::null_mut();
 static mut OVERLAY_WINDOW: *mut Object = std::ptr::null_mut();
 
+fn parse_corrections(content: &str) -> Vec<(String, String)> {
+    content
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut parts = l.splitn(2, '=');
+            let from = parts.next()?.trim().to_string();
+            let to = parts.next()?.trim().to_string();
+            if from.is_empty() { None } else { Some((from, to)) }
+        })
+        .collect()
+}
+
 fn load_corrections() -> Vec<(String, String)> {
     read_config_file("corrections")
-        .map(|content| {
-            content
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .filter_map(|l| {
-                    let mut parts = l.splitn(2, '=');
-                    let from = parts.next()?.to_string();
-                    let to = parts.next()?.to_string();
-                    if from.is_empty() { None } else { Some((from, to)) }
-                })
-                .collect()
-        })
+        .map(|content| parse_corrections(&content))
         .unwrap_or_default()
 }
 
@@ -1071,4 +1073,153 @@ fn main() {
     }
 
     run_event_tap(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ========================================================================
+    // resample
+    // ========================================================================
+
+    #[test]
+    fn resample_same_rate_returns_copy() {
+        let input = vec![1.0, 2.0, 3.0];
+        let out = resample(&input, 48000, 48000);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resample_empty_returns_empty() {
+        let out = resample(&[], 48000, 16000);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn resample_downsample_reduces_length() {
+        let input: Vec<f32> = (0..48000).map(|i| (i as f32).sin()).collect();
+        let out = resample(&input, 48000, 16000);
+        // Output should be ~1/3 the length
+        assert!((out.len() as f64 - 16000.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn resample_upsample_increases_length() {
+        let input: Vec<f32> = (0..16000).map(|i| (i as f32).sin()).collect();
+        let out = resample(&input, 16000, 48000);
+        assert!((out.len() as f64 - 48000.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn resample_preserves_endpoints() {
+        let input = vec![0.0, 0.5, 1.0];
+        let out = resample(&input, 3, 6);
+        assert!((out[0] - 0.0).abs() < 1e-6);
+    }
+
+    // ========================================================================
+    // enhance_audio
+    // ========================================================================
+
+    #[test]
+    fn enhance_audio_empty_returns_empty() {
+        let out = enhance_audio(&[], 48000);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn enhance_audio_removes_dc_offset() {
+        // Constant signal = pure DC, should be filtered to near-zero
+        let input = vec![0.5; 1000];
+        let out = enhance_audio(&input, 48000);
+        let mean: f32 = out.iter().sum::<f32>() / out.len() as f32;
+        assert!(mean.abs() < 0.01, "DC offset not removed: mean = {}", mean);
+    }
+
+    #[test]
+    fn enhance_audio_output_within_bounds() {
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 2.0).collect();
+        let out = enhance_audio(&input, 48000);
+        for &s in &out {
+            assert!(s >= -1.0 && s <= 1.0, "Sample out of bounds: {}", s);
+        }
+    }
+
+    #[test]
+    fn enhance_audio_normalizes_quiet_signal() {
+        // Very quiet signal should be amplified
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.01).collect();
+        let out = enhance_audio(&input, 48000);
+        let peak: f32 = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "Quiet signal should be amplified, peak = {}", peak);
+    }
+
+    #[test]
+    fn enhance_audio_does_not_over_amplify() {
+        // Already loud signal should not be clipped aggressively
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.9).collect();
+        let out = enhance_audio(&input, 48000);
+        let peak: f32 = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak <= 1.0);
+    }
+
+    // ========================================================================
+    // parse_corrections
+    // ========================================================================
+
+    #[test]
+    fn parse_corrections_basic() {
+        let input = "Deleke=Dileque\ndileke=Dileque\n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![
+            ("Deleke".to_string(), "Dileque".to_string()),
+            ("dileke".to_string(), "Dileque".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn parse_corrections_skips_comments_and_blanks() {
+        let input = "# This is a comment\n\nDeleke=Dileque\n   # Another comment\n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![("Deleke".to_string(), "Dileque".to_string())]);
+    }
+
+    #[test]
+    fn parse_corrections_handles_equals_in_value() {
+        let input = "foo=bar=baz\n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![("foo".to_string(), "bar=baz".to_string())]);
+    }
+
+    #[test]
+    fn parse_corrections_skips_missing_value() {
+        let input = "noequals\nvalid=yes\n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![("valid".to_string(), "yes".to_string())]);
+    }
+
+    #[test]
+    fn parse_corrections_empty_input() {
+        assert!(parse_corrections("").is_empty());
+        assert!(parse_corrections("   \n\n  ").is_empty());
+    }
+
+    #[test]
+    fn parse_corrections_trims_whitespace() {
+        let input = "  Deleke = Dileque  \n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![("Deleke".to_string(), "Dileque".to_string())]);
+    }
+
+    // ========================================================================
+    // get_paste_keycode
+    // ========================================================================
+
+    #[test]
+    fn paste_keycode_returns_valid_value() {
+        let keycode = get_paste_keycode();
+        // Should be the QWERTY 'v' keycode (9) or a mapped equivalent
+        assert!(keycode < 128, "Keycode should be in valid range: {}", keycode);
+    }
 }
