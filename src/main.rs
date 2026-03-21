@@ -123,6 +123,7 @@ const WHISPER_SAMPLE_RATE: u32 = 16000;
 struct AppState {
     audio_buffer: Arc<Mutex<Vec<f32>>>,
     keywords: Vec<String>,
+    corrections: Vec<(String, String)>,
     use_fn_key: AtomicBool,
     sample_rate: std::sync::atomic::AtomicU32,
     whisper_ctx: Arc<WhisperContext>,
@@ -141,6 +142,51 @@ static mut LANGUAGE_ITEM: *mut Object = std::ptr::null_mut();
 static HIGHLIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static mut HIGHLIGHT_ITEM: *mut Object = std::ptr::null_mut();
 static mut OVERLAY_WINDOW: *mut Object = std::ptr::null_mut();
+
+fn load_corrections() -> Vec<(String, String)> {
+    read_config_file("corrections")
+        .map(|content| {
+            content
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| {
+                    let mut parts = l.splitn(2, '=');
+                    let from = parts.next()?.to_string();
+                    let to = parts.next()?.to_string();
+                    if from.is_empty() { None } else { Some((from, to)) }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ensure_corrections_file() {
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home)
+            .join(".config")
+            .join("dileque")
+            .join("corrections");
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(
+                &path,
+                "# Post-processing corrections (one per line)\n\
+                 # Format: misspelling=correction\n\
+                 Deleke=Dileque\n\
+                 deleke=Dileque\n\
+                 DELEKE=Dileque\n\
+                 Dileke=Dileque\n\
+                 dileke=Dileque\n\
+                 DILEKE=Dileque\n\
+                 Delicke=Dileque\n\
+                 delicke=Dileque\n\
+                 Dileky=Dileque\n\
+                 dileky=Dileque\n",
+            );
+        }
+    }
+}
 
 fn read_config_file(name: &str) -> Option<String> {
     let home = env::var_os("HOME")?;
@@ -576,10 +622,14 @@ fn start_recording(state: &Arc<AppState>) {
         buffer.clear();
     }
 
+    // Always create a fresh audio stream. This ensures we get a working
+    // stream even if microphone permission was granted after the previous
+    // stream was created (which would capture silence).
     unsafe {
-        if AUDIO_STREAM.is_none() {
-            init_audio_stream(state);
-        }
+        AUDIO_STREAM = None;
+    }
+    init_audio_stream(state);
+    unsafe {
         if let Some(ref s) = AUDIO_STREAM {
             let _ = s.play();
         }
@@ -995,16 +1045,25 @@ fn main() {
         }
     };
 
+    ensure_corrections_file();
+    let corrections = load_corrections();
+
     let state = Arc::new(AppState {
         audio_buffer: Arc::new(Mutex::new(Vec::new())),
         keywords,
+        corrections,
         use_fn_key: AtomicBool::new(true),
         sample_rate: std::sync::atomic::AtomicU32::new(48000),
         whisper_ctx,
     });
 
+    // IMPORTANT: The autorelease pool must live for the entire app lifetime.
+    // If it drains before NSApp().run(), autoreleased Cocoa objects (menu items,
+    // overlay window internals) get released prematurely, causing the app to
+    // malfunction until relaunched.
+    let _pool = unsafe { NSAutoreleasePool::new(nil) };
+
     unsafe {
-        let _pool = NSAutoreleasePool::new(nil);
         let app = NSApp();
         app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
         create_overlay_window();
