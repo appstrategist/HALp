@@ -377,6 +377,7 @@ name = "dileque"
 version = "0.5.0"
 dependencies = [
  "arboard",
+ "block",
  "chrono",
  "cocoa",
  "core-foundation",

@@ -1,10 +1,8 @@
-# Dileque
+# Haalp
 
 A macOS menu bar app for voice-to-text. Hold Fn, speak, release — transcribed text is pasted into whatever app you're using. Runs entirely offline using [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) via [whisper.cpp](https://github.com/ggerganov/whisper.cpp). No cloud APIs, no API keys, no costs.
 
-*Dileque* — from the Spanish *"dile que"* (tell it that).
-
-Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik), which uses Deepgram/Groq cloud APIs. Dileque replaces those with fully local transcription powered by whisper.cpp with Metal GPU acceleration.
+Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik), which uses Deepgram/Groq cloud APIs. Haalp replaces those with fully local transcription powered by whisper.cpp with Metal GPU acceleration.
 
 ## How it works
 
@@ -13,6 +11,8 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 - The focused text field glows orange while recording (works in full-screen mode too)
 - Microphone is only active while you hold the key (yellow macOS mic indicator confirms this)
 - Supports English and Spanish (toggle bilingual mode in the menu)
+- **Hold Shift** while recording to prevent auto-submit (when auto-Return is enabled)
+- Falls back to the **Option key** if Fn is not detected after 5 seconds
 
 ## Requirements
 
@@ -26,15 +26,15 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 ### 1. Clone the repo
 
 ```bash
-git clone https://github.com/appstrategist/dileque.git
-cd dileque
+git clone https://github.com/appstrategist/haalp.git
+cd haalp
 ```
 
 ### 2. Download the Whisper model
 
 ```bash
-mkdir -p ~/.config/dileque/models
-curl -L -o ~/.config/dileque/models/ggml-large-v3-turbo.bin \
+mkdir -p ~/.config/haalp/models
+curl -L -o ~/.config/haalp/models/ggml-large-v3-turbo.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
 ```
 
@@ -46,57 +46,44 @@ This is ~1.5 GB and only needs to be downloaded once.
 bash build-app.sh
 ```
 
-This builds the binary with Metal GPU acceleration and installs to `/Applications/Dileque.app`.
+This builds the binary with Metal GPU acceleration, signs it with a developer certificate, and installs to `/Applications/Haalp.app`.
 
-### 4. Clear quarantine (if Gatekeeper blocks it)
-
-```bash
-xattr -cr /Applications/Dileque.app
-```
-
-### 5. Launch
+To build a `.pkg` installer for distribution instead:
 
 ```bash
-open /Applications/Dileque.app
+bash build-pkg.sh
 ```
 
-### 6. Grant permissions
+### 4. Launch
 
-Dileque needs three macOS permissions to function. On first launch, you'll be prompted for some of these automatically. For others, you'll need to add the app manually.
+```bash
+open /Applications/Haalp.app
+```
 
-Go to **System Settings > Privacy & Security** and grant the following:
+### 5. Grant permissions
 
-| Permission | Purpose | How to Grant |
-|------------|---------|--------------|
-| **Input Monitoring** | Detect Fn key press | Add Dileque.app via the + button |
-| **Microphone** | Record your voice | Prompted automatically on first use, or add manually |
-| **Accessibility** | Paste transcribed text and highlight the active text field | Add Dileque.app via the + button |
+On first launch (or any launch where a permission is missing), Haalp shows an **onboarding wizard** that walks you through each required permission with buttons that trigger the native OS permission dialogs directly.
 
-**Step by step:**
+Haalp needs three macOS permissions:
 
-1. Open **System Settings > Privacy & Security > Input Monitoring**
-2. Click the **+** button, navigate to `/Applications/Dileque.app`, and add it
-3. Do the same for **Privacy & Security > Accessibility**
-4. The microphone permission will be requested automatically when you first hold Fn to record
+| Permission | Purpose |
+|------------|---------|
+| **Input Monitoring** | Detect only when you hold the Fn key |
+| **Microphone** | Record your voice while Fn is held |
+| **Accessibility** | Paste transcribed text and highlight the active text field |
 
-> **Important: After upgrading or rebuilding Dileque**, macOS may revoke these permissions because the binary signature changes. If the app stops working after an update:
-> 1. Go to each of the three permission screens above
-> 2. **Remove** Dileque from the list (select it and click the − button)
-> 3. **Re-add** it (click + and select `/Applications/Dileque.app`)
-> 4. Run `xattr -cr /Applications/Dileque.app` in Terminal to clear quarantine
-> 5. Relaunch the app
-
-> **Tip:** If the Fn key doesn't work, go to **System Settings > Keyboard** and change **"Press 🌐 key to"** to **"Do Nothing"**. The app falls back to the Option key if Fn is not detected after 5 seconds.
+You also need to **disable macOS Dictation**, which captures the Fn key and prevents Haalp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
 
 ## Menu bar options
 
 Click the 🟠 icon in the menu bar to access:
 
-- **Press Return after paste** — automatically presses Return after pasting (useful for chat apps)
+- **Press Return after paste** — automatically presses Return after pasting (useful for chat apps). Hold **Shift** while recording to suppress auto-return for a single recording.
 - **Bilingual** — enable auto-detection of English and Spanish (off by default for faster transcription)
 - **Highlight text field** — shows an orange glow around the active text field while recording, visible even in full-screen mode (on by default; disable to use a small dot overlay instead)
 - **Edit Keywords...** — add custom vocabulary to improve transcription accuracy
-- **Quit Dileque**
+- **Help...** — reopen the onboarding wizard to review permissions and tips
+- **Quit Haalp**
 
 ## Custom keywords
 
@@ -104,7 +91,7 @@ Add words the transcription engine often gets wrong — proper nouns, technical 
 
 ```bash
 # Edit via menu bar > "Edit Keywords...", or directly:
-cat > ~/.config/dileque/keywords << 'EOF'
+cat > ~/.config/haalp/keywords << 'EOF'
 # One term per line
 Anthropic
 Claude
@@ -115,9 +102,23 @@ EOF
 
 Keywords are sent as prompt hints to Whisper. They reload each recording session.
 
+## Post-transcription corrections
+
+Fix words Whisper consistently gets wrong using find/replace pairs:
+
+```bash
+cat > ~/.config/haalp/corrections << 'EOF'
+# Format: misspelling=correction (one per line)
+Halp=Haalp
+kube control=kubectl
+EOF
+```
+
+Corrections are applied after each transcription and reload every recording session.
+
 ## Configuration files
 
-All config lives in `~/.config/dileque/`:
+All config lives in `~/.config/haalp/`:
 
 | File | Purpose |
 |------|---------|
@@ -126,11 +127,13 @@ All config lives in `~/.config/dileque/`:
 | `auto_return` | Contains "1" to enable auto-Return after paste |
 | `language` | Contains "2" for bilingual mode |
 | `highlight` | Contains "0" to disable text field highlighting |
+| `corrections` | Post-transcription find/replace pairs (`from=to`, one per line) |
+| `onboarded` | Marker file created after first-launch wizard |
 | `error.log` | Error log (created on errors) |
 
 ## How it differs from FnKey
 
-| | FnKey | Dileque |
+| | FnKey | Haalp |
 |---|-------|---------|
 | **Transcription** | Cloud (Deepgram/Groq) | Local (whisper.cpp) |
 | **API keys required** | Yes | No |
@@ -139,13 +142,13 @@ All config lives in `~/.config/dileque/`:
 | **GPU acceleration** | N/A | Metal (Apple Silicon) |
 | **Internet required** | Yes | No |
 | **Visual feedback** | Menu bar icon only | Orange text field highlight + menu bar icon |
+| **Setup** | Manual | Guided onboarding wizard |
 
 ## Known limitations
 
 - **Slight recording delay**: There's a brief moment when you start speaking before audio capture begins. This is a deliberate tradeoff — eliminating it would require the mic to be always active. The current design prioritizes privacy.
 - **Short utterances**: Very short or unclear speech (under ~1 second) may not produce output.
 - **Nonsense words**: Whisper maps audio to real language, so gibberish won't transcribe well.
-- **Permissions after rebuild**: You may need to re-grant permissions after rebuilding (see the upgrade instructions above).
 
 ## Credits
 
