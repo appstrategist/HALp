@@ -1,4 +1,8 @@
 /target/
-Dileque.app/
+Haalp.app/
 .DS_Store
 icon.iconset/
+haalp.csr
+haalp.cer
+*.pkg
+pkg-scripts/

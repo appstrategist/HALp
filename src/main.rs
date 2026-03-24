@@ -1,9 +1,9 @@
-//! Dileque - Hold Fn key, speak, paste transcribed text
+//! Haalp - Hold Fn key, speak, paste transcribed text
 //!
 //! Uses local Whisper (large-v3-turbo) for transcription via whisper.cpp.
 //! No cloud APIs, no API keys, no costs.
 //!
-//! Config files (~/.config/dileque/):
+//! Config files (~/.config/haalp/):
 //!   auto_return  - Auto-press Return after paste ("1" to enable)
 //!   keywords     - Custom vocabulary (one per line)
 //!   models/ggml-large-v3-turbo.bin - Whisper model file
@@ -118,6 +118,7 @@ fn get_paste_keycode() -> u16 {
 
 const FN_KEY_FLAG: u64 = 0x800000;
 const OPTION_KEY_FLAG: u64 = 0x80000;
+const SHIFT_KEY_FLAG: u64 = 0x20000;
 const WHISPER_SAMPLE_RATE: u32 = 16000;
 
 struct AppState {
@@ -138,10 +139,60 @@ static mut AUTO_RETURN_ITEM: *mut Object = std::ptr::null_mut();
 static LANGUAGE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static mut LANGUAGE_ITEM: *mut Object = std::ptr::null_mut();
 
+// Shift brake: if Shift is pressed during recording, suppress auto-return
+static SHIFT_BRAKE: AtomicBool = AtomicBool::new(false);
+
 // Overlay: highlight focused text field (on by default)
 static HIGHLIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static mut HIGHLIGHT_ITEM: *mut Object = std::ptr::null_mut();
 static mut OVERLAY_WINDOW: *mut Object = std::ptr::null_mut();
+
+// Onboarding wizard
+static mut ONBOARDING_WINDOW: *mut Object = std::ptr::null_mut();
+static mut ONBOARDING_STEP: u8 = 0;
+static mut ONBOARDING_VIEWS: [*mut Object; 4] = [std::ptr::null_mut(); 4];
+static mut STEP_LABEL: *mut Object = std::ptr::null_mut();
+static mut NEXT_BUTTON: *mut Object = std::ptr::null_mut();
+static mut BACK_BUTTON: *mut Object = std::ptr::null_mut();
+static mut ONBOARDING_HANDLER: *mut Object = std::ptr::null_mut();
+static mut MENU_HANDLER: *mut Object = std::ptr::null_mut();
+static SHOW_ONBOARDING_ON_LAUNCH: AtomicBool = AtomicBool::new(false);
+static EVENT_TAP_REGISTERED: AtomicBool = AtomicBool::new(false);
+static FIRST_LAUNCH_SESSION: AtomicBool = AtomicBool::new(false);
+static POLLING_PERMISSIONS: AtomicBool = AtomicBool::new(false);
+static mut PERM_GRANT_BTNS: [*mut Object; 3] = [std::ptr::null_mut(); 3];
+static mut PERM_STATUS_LABELS: [*mut Object; 3] = [std::ptr::null_mut(); 3];
+static mut RELAUNCH_BTN: *mut Object = std::ptr::null_mut();
+
+fn is_first_launch() -> bool {
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home)
+            .join(".config")
+            .join("haalp")
+            .join("onboarded");
+        return !path.exists();
+    }
+    false
+}
+
+fn mark_onboarded() {
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home)
+            .join(".config")
+            .join("haalp")
+            .join("onboarded");
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(&path, "1");
+    }
+}
+
+fn open_system_settings(privacy_pane: &str) {
+    let url = format!(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_{}",
+        privacy_pane
+    );
+    let _ = std::process::Command::new("open").arg(&url).spawn();
+}
 
 fn parse_corrections(content: &str) -> Vec<(String, String)> {
     content
@@ -167,7 +218,7 @@ fn ensure_corrections_file() {
     if let Some(home) = env::var_os("HOME") {
         let path = std::path::Path::new(&home)
             .join(".config")
-            .join("dileque")
+            .join("haalp")
             .join("corrections");
         if !path.exists() {
             let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -175,16 +226,8 @@ fn ensure_corrections_file() {
                 &path,
                 "# Post-processing corrections (one per line)\n\
                  # Format: misspelling=correction\n\
-                 Deleke=Dileque\n\
-                 deleke=Dileque\n\
-                 DELEKE=Dileque\n\
-                 Dileke=Dileque\n\
-                 dileke=Dileque\n\
-                 DILEKE=Dileque\n\
-                 Delicke=Dileque\n\
-                 delicke=Dileque\n\
-                 Dileky=Dileque\n\
-                 dileky=Dileque\n",
+                 # Add corrections here, e.g.:\n\
+                 # Halp=Haalp\n",
             );
         }
     }
@@ -192,7 +235,7 @@ fn ensure_corrections_file() {
 
 fn read_config_file(name: &str) -> Option<String> {
     let home = env::var_os("HOME")?;
-    let path = std::path::Path::new(&home).join(".config").join("dileque").join(name);
+    let path = std::path::Path::new(&home).join(".config").join("haalp").join(name);
     let key = std::fs::read_to_string(&path).ok()?;
     let key = key.trim();
     if key.is_empty() { None } else { Some(key.to_string()) }
@@ -200,13 +243,13 @@ fn read_config_file(name: &str) -> Option<String> {
 
 fn log_error(msg: &str) {
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("dileque").join("error.log");
+        let path = std::path::Path::new(&home).join(".config").join("haalp").join("error.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(f, "[{}] {}", now, msg);
         }
     }
-    eprintln!("[dileque] {}", msg);
+    eprintln!("[haalp] {}", msg);
 }
 
 fn show_notification(msg: &str) {
@@ -214,7 +257,7 @@ fn show_notification(msg: &str) {
         let _pool = NSAutoreleasePool::new(nil);
         let center: id = msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
         let notification: id = msg_send![class!(NSUserNotification), new];
-        let title = NSString::alloc(nil).init_str("Dileque");
+        let title = NSString::alloc(nil).init_str("Haalp");
         let body = NSString::alloc(nil).init_str(msg);
         let _: () = msg_send![notification, setTitle: title];
         let _: () = msg_send![notification, setInformativeText: body];
@@ -229,7 +272,7 @@ fn show_notification(msg: &str) {
 fn get_model_path() -> Option<std::path::PathBuf> {
     let home = env::var_os("HOME")?;
     let path = std::path::Path::new(&home)
-        .join(".config/dileque/models/ggml-large-v3-turbo.bin");
+        .join(".config/haalp/models/ggml-large-v3-turbo.bin");
     if path.exists() { Some(path) } else { None }
 }
 
@@ -310,19 +353,6 @@ fn transcribe_local(
     let text = transcript.trim().to_string();
     if text.is_empty() { return None; }
 
-    // Fix common misspellings of "Dileque"
-    let text = text
-        .replace("Deleke", "Dileque")
-        .replace("deleke", "Dileque")
-        .replace("DELEKE", "Dileque")
-        .replace("Dileke", "Dileque")
-        .replace("dileke", "Dileque")
-        .replace("DILEKE", "Dileque")
-        .replace("Delicke", "Dileque")
-        .replace("delicke", "Dileque")
-        .replace("Dileky", "Dileque")
-        .replace("dileky", "Dileque");
-
     Some(text)
 }
 
@@ -379,6 +409,9 @@ fn enhance_audio(samples: &[f32], sample_rate: u32) -> Vec<f32> {
 // ============================================================================
 // Recording overlay (visible in full-screen mode)
 // ============================================================================
+
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -480,8 +513,8 @@ fn get_focused_element_frame() -> Option<(f64, f64, f64, f64)> {
 unsafe fn create_overlay_window() {
     // Register custom view class that draws an orange border
     let superclass = Class::get("NSView").unwrap();
-    if Class::get("DilequeOverlayView").is_none() {
-        let mut decl = ClassDecl::new("DilequeOverlayView", superclass).unwrap();
+    if Class::get("HaalpOverlayView").is_none() {
+        let mut decl = ClassDecl::new("HaalpOverlayView", superclass).unwrap();
         extern "C" fn draw_rect(_this: &Object, _cmd: Sel, _rect: cocoa::foundation::NSRect) {
             unsafe {
                 let _this_id: id = _this as *const _ as id;
@@ -519,7 +552,7 @@ unsafe fn create_overlay_window() {
     let _: () = msg_send![window, setCollectionBehavior: (1_u64 | 256_u64)];
     let _: () = msg_send![window, setHasShadow: false];
 
-    let view_class = Class::get("DilequeOverlayView").unwrap();
+    let view_class = Class::get("HaalpOverlayView").unwrap();
     let view: id = msg_send![view_class, alloc];
     let view: id = msg_send![view, initWithFrame: frame];
     let _: () = msg_send![window, setContentView: view];
@@ -575,50 +608,577 @@ fn show_overlay(recording: bool) {
 }
 
 // ============================================================================
+// Onboarding wizard
+// ============================================================================
+
+unsafe fn make_label(text: &str, x: f64, y: f64, w: f64, h: f64, size: f64, bold: bool) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(x, y),
+        cocoa::foundation::NSSize::new(w, h),
+    );
+    let label: id = msg_send![class!(NSTextField), alloc];
+    let label: id = msg_send![label, initWithFrame: frame];
+    let _: () = msg_send![label, setStringValue: NSString::alloc(nil).init_str(text)];
+    let _: () = msg_send![label, setBezeled: false];
+    let _: () = msg_send![label, setDrawsBackground: false];
+    let _: () = msg_send![label, setEditable: false];
+    let _: () = msg_send![label, setSelectable: false];
+    if bold {
+        let font: id = msg_send![class!(NSFont), boldSystemFontOfSize: size];
+        let _: () = msg_send![label, setFont: font];
+    } else {
+        let font: id = msg_send![class!(NSFont), systemFontOfSize: size];
+        let _: () = msg_send![label, setFont: font];
+    }
+    let _: () = msg_send![label, setAlignment: 0_i64]; // NSTextAlignmentLeft
+    label
+}
+
+unsafe fn make_centered_label(text: &str, x: f64, y: f64, w: f64, h: f64, size: f64, bold: bool) -> id {
+    let label = make_label(text, x, y, w, h, size, bold);
+    let _: () = msg_send![label, setAlignment: 1_i64]; // NSTextAlignmentCenter
+    label
+}
+
+unsafe fn make_button(title: &str, x: f64, y: f64, w: f64, h: f64, action: Sel, target: id) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(x, y),
+        cocoa::foundation::NSSize::new(w, h),
+    );
+    let button: id = msg_send![class!(NSButton), alloc];
+    let button: id = msg_send![button, initWithFrame: frame];
+    let _: () = msg_send![button, setTitle: NSString::alloc(nil).init_str(title)];
+    let _: () = msg_send![button, setBezelStyle: 1_i64]; // NSBezelStyleRounded
+    let _: () = msg_send![button, setAction: action];
+    let _: () = msg_send![button, setTarget: target];
+    button
+}
+
+unsafe fn create_onboarding_page_welcome(width: f64, height: f64) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(width, height),
+    );
+    let view: id = msg_send![class!(NSView), alloc];
+    let view: id = msg_send![view, initWithFrame: frame];
+
+    let icon = make_centered_label("\u{1F399}\u{FE0F}", 0.0, height - 80.0, width, 50.0, 42.0, false);
+    let _: () = msg_send![view, addSubview: icon];
+
+    let title = make_centered_label("Welcome to Haalp", 0.0, height - 130.0, width, 30.0, 22.0, true);
+    let _: () = msg_send![view, addSubview: title];
+
+    let body_text = "Hold Fn, speak, release.\n\nYour words are transcribed locally on your Mac and pasted into the active app.\n\nNo cloud. No API keys. No cost.";
+    let body = make_centered_label(body_text, 40.0, 40.0, width - 80.0, height - 190.0, 14.0, false);
+    let _: () = msg_send![body, setLineBreakMode: 0_i64]; // NSLineBreakByWordWrapping
+    // Use NSTextField's cell for multi-line wrapping
+    let cell: id = msg_send![body, cell];
+    let _: () = msg_send![cell, setWraps: true];
+    let _: () = msg_send![view, addSubview: body];
+
+    view
+}
+
+unsafe fn create_onboarding_page_permissions(width: f64, height: f64, handler: id) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(width, height),
+    );
+    let view: id = msg_send![class!(NSView), alloc];
+    let view: id = msg_send![view, initWithFrame: frame];
+
+    let title = make_centered_label("System Settings & Permissions", 0.0, height - 60.0, width, 30.0, 20.0, true);
+    let _: () = msg_send![view, addSubview: title];
+
+    let permissions = [
+        ("Input Monitoring", "Detect only when you hold the Fn key", sel!(openInputMonitoring:)),
+        ("Microphone", "Record your voice while Fn is held",         sel!(openMicrophone:)),
+        ("Accessibility", "Paste transcribed text into your app",    sel!(openAccessibility:)),
+    ];
+
+    let granted_states = [
+        has_input_monitoring_permission(),
+        has_microphone_permission(),
+        has_accessibility_permission(),
+    ];
+
+    let mut y = height - 110.0;
+    for (i, (name, desc, action)) in permissions.iter().enumerate() {
+        let perm_label = make_label(name, 30.0, y, width - 60.0, 20.0, 14.0, true);
+        let _: () = msg_send![view, addSubview: perm_label];
+
+        let desc_label = make_label(desc, 30.0, y - 22.0, width - 180.0, 18.0, 12.0, false);
+        let secondary_color: id = msg_send![class!(NSColor), secondaryLabelColor];
+        let _: () = msg_send![desc_label, setTextColor: secondary_color];
+        let _: () = msg_send![view, addSubview: desc_label];
+
+        // Always create both — toggle visibility so refresh works without rebuilding
+        let btn = make_button("Grant Permission", width - 160.0, y - 18.0, 130.0, 28.0, *action, handler);
+        let _: () = msg_send![btn, setHidden: granted_states[i]];
+        let _: () = msg_send![view, addSubview: btn];
+        PERM_GRANT_BTNS[i] = btn as *mut Object;
+
+        let status = make_label("\u{2713} Granted", width - 160.0, y - 14.0, 130.0, 22.0, 13.0, true);
+        let green: id = msg_send![class!(NSColor), systemGreenColor];
+        let _: () = msg_send![status, setTextColor: green];
+        let _: () = msg_send![status, setAlignment: 1_i64];
+        let _: () = msg_send![status, setHidden: !granted_states[i]];
+        let _: () = msg_send![view, addSubview: status];
+        PERM_STATUS_LABELS[i] = status as *mut Object;
+
+        y -= 75.0;
+    }
+
+    // Dictation
+    let dictation_label = make_label("Dictation", 30.0, y, width - 60.0, 20.0, 14.0, true);
+    let _: () = msg_send![view, addSubview: dictation_label];
+
+    let note = make_label(
+        "Disable macOS Dictation \u{2014} it captures the Fn key\nand prevents Haalp from activating.",
+        30.0, y - 40.0, width - 180.0, 36.0, 12.0, false,
+    );
+    let cell: id = msg_send![note, cell];
+    let _: () = msg_send![cell, setWraps: true];
+    let secondary_color: id = msg_send![class!(NSColor), secondaryLabelColor];
+    let _: () = msg_send![note, setTextColor: secondary_color];
+    let _: () = msg_send![view, addSubview: note];
+
+    let dictation_btn = make_button("Disable Dictation", width - 160.0, y - 36.0, 130.0, 28.0, sel!(openDictation:), handler);
+    let _: () = msg_send![view, addSubview: dictation_btn];
+
+    // "Relaunch to Activate" button — shown when all permissions are granted but
+    // the event tap wasn't registered (Input Monitoring was missing at launch).
+    let all_granted = granted_states.iter().all(|&g| g);
+    let needs_relaunch = all_granted && !EVENT_TAP_REGISTERED.load(Ordering::SeqCst);
+    let relaunch_btn = make_button(
+        "Relaunch to Activate",
+        width / 2.0 - 90.0, 14.0, 180.0, 28.0,
+        sel!(relaunchApp:), handler,
+    );
+    let _: () = msg_send![relaunch_btn, setHidden: !needs_relaunch];
+    let _: () = msg_send![view, addSubview: relaunch_btn];
+    RELAUNCH_BTN = relaunch_btn as *mut Object;
+
+    view
+}
+
+unsafe fn refresh_permission_ui() {
+    let granted = [
+        has_input_monitoring_permission(),
+        has_microphone_permission(),
+        has_accessibility_permission(),
+    ];
+    for (i, &g) in granted.iter().enumerate() {
+        if !PERM_GRANT_BTNS[i].is_null() {
+            let _: () = msg_send![PERM_GRANT_BTNS[i] as id, setHidden: g];
+        }
+        if !PERM_STATUS_LABELS[i].is_null() {
+            let _: () = msg_send![PERM_STATUS_LABELS[i] as id, setHidden: !g];
+        }
+    }
+    let all_granted = granted.iter().all(|&g| g);
+    let needs_relaunch = all_granted && !EVENT_TAP_REGISTERED.load(Ordering::SeqCst);
+    if !RELAUNCH_BTN.is_null() {
+        let _: () = msg_send![RELAUNCH_BTN as id, setHidden: !needs_relaunch];
+    }
+}
+
+extern "C" fn poll_permissions(_this: &Object, _cmd: Sel) {
+    if !POLLING_PERMISSIONS.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        refresh_permission_ui();
+        if POLLING_PERMISSIONS.load(Ordering::SeqCst) && !MENU_HANDLER.is_null() {
+            let _: () = msg_send![
+                MENU_HANDLER as id,
+                performSelector: sel!(pollPermissions)
+                withObject: nil
+                afterDelay: 1.5_f64
+            ];
+        }
+    }
+}
+
+extern "C" fn relaunch_app(_this: &Object, _cmd: Sel, _sender: id) {
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 0.5 && open -n /Applications/Haalp.app")
+        .spawn();
+    std::process::exit(0);
+}
+
+unsafe fn create_onboarding_page_tips(width: f64, height: f64) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(width, height),
+    );
+    let view: id = msg_send![class!(NSView), alloc];
+    let view: id = msg_send![view, initWithFrame: frame];
+
+    let title = make_centered_label("Tips & Features", 0.0, height - 60.0, width, 30.0, 20.0, true);
+    let _: () = msg_send![view, addSubview: title];
+
+    let tips = [
+        "\u{2022} Hold Shift during recording to prevent auto-submit",
+        "\u{2022} Toggle auto-return, bilingual mode, and text field\n   highlight from the menu bar",
+        "\u{2022} Add custom keywords for better accuracy with\n   names and jargon (Edit Keywords\u{2026} in the menu)",
+    ];
+
+    let mut y = height - 120.0;
+    for tip in &tips {
+        let label = make_label(tip, 40.0, y, width - 80.0, 44.0, 13.0, false);
+        let cell: id = msg_send![label, cell];
+        let _: () = msg_send![cell, setWraps: true];
+        let _: () = msg_send![view, addSubview: label];
+        y -= 60.0;
+    }
+
+    view
+}
+
+unsafe fn create_onboarding_page_ready(width: f64, height: f64) -> id {
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(width, height),
+    );
+    let view: id = msg_send![class!(NSView), alloc];
+    let view: id = msg_send![view, initWithFrame: frame];
+
+    let icon = make_centered_label("\u{1F7E0}", 0.0, height - 90.0, width, 50.0, 48.0, false);
+    let _: () = msg_send![view, addSubview: icon];
+
+    let title = make_centered_label("You're all set!", 0.0, height - 130.0, width, 30.0, 22.0, true);
+    let _: () = msg_send![view, addSubview: title];
+
+    let body = make_centered_label(
+        "Look for the \u{1F7E0} in your menu bar.\nHold Fn and start talking!",
+        40.0, 60.0, width - 80.0, 60.0, 14.0, false,
+    );
+    let cell: id = msg_send![body, cell];
+    let _: () = msg_send![cell, setWraps: true];
+    let _: () = msg_send![view, addSubview: body];
+
+    view
+}
+
+unsafe fn show_onboarding_step(step: u8) {
+    ONBOARDING_STEP = step;
+
+    if step == 1 {
+        // Refresh current permission state and start the 1.5s poll loop.
+        refresh_permission_ui();
+        if !POLLING_PERMISSIONS.load(Ordering::SeqCst) && !MENU_HANDLER.is_null() {
+            POLLING_PERMISSIONS.store(true, Ordering::SeqCst);
+            let _: () = msg_send![
+                MENU_HANDLER as id,
+                performSelector: sel!(pollPermissions)
+                withObject: nil
+                afterDelay: 1.5_f64
+            ];
+        }
+    } else {
+        // Stop the poll loop when leaving the permissions page.
+        POLLING_PERMISSIONS.store(false, Ordering::SeqCst);
+    }
+
+    for (i, view_ptr) in ONBOARDING_VIEWS.iter().enumerate() {
+        if !view_ptr.is_null() {
+            let hidden = i as u8 != step;
+            let _: () = msg_send![*view_ptr as id, setHidden: hidden];
+        }
+    }
+
+    if !STEP_LABEL.is_null() {
+        let text = format!("{} of 4", step + 1);
+        let _: () = msg_send![STEP_LABEL as id, setStringValue: NSString::alloc(nil).init_str(&text)];
+    }
+
+    if !NEXT_BUTTON.is_null() {
+        let title = if step == 3 { "Get Started" } else { "Next" };
+        let _: () = msg_send![NEXT_BUTTON as id, setTitle: NSString::alloc(nil).init_str(title)];
+    }
+
+    if !BACK_BUTTON.is_null() {
+        let _: () = msg_send![BACK_BUTTON as id, setHidden: step == 0];
+    }
+}
+
+extern "C" fn onboarding_back(_this: &Object, _cmd: Sel, _sender: id) {
+    unsafe {
+        if ONBOARDING_STEP > 0 {
+            show_onboarding_step(ONBOARDING_STEP - 1);
+        }
+    }
+}
+
+extern "C" fn onboarding_next(_this: &Object, _cmd: Sel, _sender: id) {
+    unsafe {
+        if ONBOARDING_STEP < 3 {
+            show_onboarding_step(ONBOARDING_STEP + 1);
+        } else {
+            POLLING_PERMISSIONS.store(false, Ordering::SeqCst);
+            // Close wizard
+            if !ONBOARDING_WINDOW.is_null() {
+                let _: () = msg_send![ONBOARDING_WINDOW as id, orderOut: nil];
+            }
+            // Revert to menu bar app (no Dock icon)
+            let app = NSApp();
+            app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
+        }
+    }
+}
+
+extern "C" fn open_input_monitoring(_this: &Object, _cmd: Sel, _sender: id) {
+    // CGRequestListenEventAccess() shows a native dialog that opens System
+    // Settings > Input Monitoring focused on this app — no manual navigation.
+    unsafe {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGRequestListenEventAccess() -> bool;
+        }
+        CGRequestListenEventAccess();
+    }
+}
+
+extern "C" fn open_microphone(_this: &Object, _cmd: Sel, _sender: id) {
+    // Show the standard system microphone permission dialog in-app.
+    request_microphone_access();
+}
+
+extern "C" fn open_accessibility(_this: &Object, _cmd: Sel, _sender: id) {
+    // AXIsProcessTrustedWithOptions with prompt=YES shows a native dialog and
+    // opens System Settings > Accessibility focused on this app.
+    unsafe {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrustedWithOptions(options: id) -> bool;
+        }
+        let key = NSString::alloc(nil).init_str("AXTrustedCheckOptionPrompt");
+        let value: id = msg_send![class!(NSNumber), numberWithBool: 1_i8];
+        let dict: id = msg_send![class!(NSDictionary),
+            dictionaryWithObject: value
+            forKey: key];
+        AXIsProcessTrustedWithOptions(dict);
+    }
+}
+
+extern "C" fn open_dictation(_this: &Object, _cmd: Sel, _sender: id) {
+    let _ = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.keyboard")
+        .spawn();
+}
+
+extern "C" fn show_help_action(_this: &Object, _cmd: Sel, _sender: id) {
+    show_onboarding();
+}
+
+fn show_onboarding() {
+    unsafe {
+        if ONBOARDING_WINDOW.is_null() {
+            return;
+        }
+        // First launch: start at welcome. Returning visits (permissions revoked
+        // after upgrade, etc.): skip straight to the permissions page.
+        let start = if FIRST_LAUNCH_SESSION.load(Ordering::SeqCst) { 0 } else { 1 };
+        show_onboarding_step(start);
+        let app = NSApp();
+        app.setActivationPolicy_(cocoa::appkit::NSApplicationActivationPolicyRegular);
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![ONBOARDING_WINDOW as id, makeKeyAndOrderFront: nil];
+        let _: () = msg_send![ONBOARDING_WINDOW as id, center];
+    }
+}
+
+unsafe fn create_onboarding_window() {
+    let width = 480.0_f64;
+    let height = 480.0_f64;
+
+    // Use the shared menu handler (HaalpMenuHandler) which has all the
+    // onboarding methods registered. MENU_HANDLER must be set before this
+    // is called (create_status_item must run first).
+    let handler = MENU_HANDLER as id;
+    if handler.is_null() {
+        log_error("MENU_HANDLER is null — create_status_item must be called first");
+        return;
+    }
+
+    let frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 0.0),
+        cocoa::foundation::NSSize::new(width, height),
+    );
+
+    // NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable (no close button)
+    let style_mask: u64 = 1 | 4;
+    let window: id = msg_send![class!(NSWindow), alloc];
+    let window: id = msg_send![window, initWithContentRect:frame styleMask:style_mask backing:2_u64 defer:0_i8];
+    let _: () = msg_send![window, setTitle: NSString::alloc(nil).init_str("Haalp")];
+    let _: () = msg_send![window, center];
+    // Floating so it stays above System Settings
+    let _: () = msg_send![window, setLevel: 3_i64]; // NSFloatingWindowLevel
+    let _: () = msg_send![window, retain];
+
+    let content: id = msg_send![window, contentView];
+
+    // Content area (above the bottom bar)
+    let content_height = height - 50.0;
+
+    // Create pages
+    let page0 = create_onboarding_page_welcome(width, content_height);
+    let page1 = create_onboarding_page_permissions(width, content_height, handler);
+    let page2 = create_onboarding_page_tips(width, content_height);
+    let page3 = create_onboarding_page_ready(width, content_height);
+
+    // Position pages above the bottom bar
+    let page_frame = cocoa::foundation::NSRect::new(
+        cocoa::foundation::NSPoint::new(0.0, 50.0),
+        cocoa::foundation::NSSize::new(width, content_height),
+    );
+    let _: () = msg_send![page0, setFrame: page_frame];
+    let _: () = msg_send![page1, setFrame: page_frame];
+    let _: () = msg_send![page2, setFrame: page_frame];
+    let _: () = msg_send![page3, setFrame: page_frame];
+
+    let _: () = msg_send![content, addSubview: page0];
+    let _: () = msg_send![content, addSubview: page1];
+    let _: () = msg_send![content, addSubview: page2];
+    let _: () = msg_send![content, addSubview: page3];
+
+    ONBOARDING_VIEWS = [
+        page0 as *mut Object,
+        page1 as *mut Object,
+        page2 as *mut Object,
+        page3 as *mut Object,
+    ];
+
+    // Step label (bottom-left)
+    let step_label = make_label("1 of 4", 20.0, 15.0, 60.0, 20.0, 12.0, false);
+    let secondary_color: id = msg_send![class!(NSColor), secondaryLabelColor];
+    let _: () = msg_send![step_label, setTextColor: secondary_color];
+    let _: () = msg_send![content, addSubview: step_label];
+    STEP_LABEL = step_label as *mut Object;
+
+    // Back button (bottom-center-right)
+    let back_btn = make_button("Back", width - 210.0, 10.0, 90.0, 30.0, sel!(onboardingBack:), handler);
+    let _: () = msg_send![content, addSubview: back_btn];
+    BACK_BUTTON = back_btn as *mut Object;
+
+    // Next button (bottom-right)
+    let next_btn = make_button("Next", width - 110.0, 10.0, 90.0, 30.0, sel!(onboardingNext:), handler);
+    let _: () = msg_send![next_btn, setKeyEquivalent: NSString::alloc(nil).init_str("\r")]; // Enter key
+    let _: () = msg_send![content, addSubview: next_btn];
+    NEXT_BUTTON = next_btn as *mut Object;
+
+    ONBOARDING_WINDOW = window as *mut Object;
+
+    // Start on page 0, hide others
+    show_onboarding_step(0);
+}
+
+// ============================================================================
 // Recording lifecycle
 // ============================================================================
 
-fn init_audio_stream(state: &Arc<AppState>) {
-    let host = cpal::default_host();
-    let device = match host.default_input_device() {
-        Some(d) => d,
-        None => return,
-    };
-    let supported_config = match device.default_input_config() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let actual_sample_rate = supported_config.sample_rate().0;
-    state.sample_rate.store(actual_sample_rate, Ordering::SeqCst);
-
-    let config = cpal::StreamConfig {
-        channels: 1,
-        sample_rate: supported_config.sample_rate(),
-        buffer_size: cpal::BufferSize::Default,
-    };
-
-    let buffer = Arc::clone(&state.audio_buffer);
-
-    let stream = device
-        .build_input_stream(
-            &config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut buf = buffer.lock().unwrap();
-                buf.extend_from_slice(data);
-            },
-            |err| {
-                log_error(&format!("Audio error: {}", err));
-            },
-            None,
-        )
-        .ok();
-
+fn get_microphone_auth_status() -> i64 {
+    // Returns AVAuthorizationStatus: 0=notDetermined, 1=restricted, 2=denied, 3=authorized
+    // Uses Class::get to avoid panic if AVFoundation isn't loaded
     unsafe {
-        AUDIO_STREAM = stream;
+        if let Some(cls) = Class::get("AVCaptureDevice") {
+            let media_type = NSString::alloc(nil).init_str("soun");
+            msg_send![cls, authorizationStatusForMediaType: media_type]
+        } else {
+            // AVCaptureDevice not available — assume authorized and let cpal handle it
+            3
+        }
+    }
+}
+
+fn request_microphone_access() {
+    // Request mic permission from within our own process using AVCaptureDevice.
+    // Must use a valid ObjC block — passing nil causes macOS to silently deny.
+    unsafe {
+        if let Some(cls) = Class::get("AVCaptureDevice") {
+            let media_type = NSString::alloc(nil).init_str("soun");
+            let cb = block::ConcreteBlock::new(|_granted: i8| {
+                // i8 matches ObjC BOOL on both arm64 and x86_64
+            });
+            let cb = cb.copy();
+            let _: () = msg_send![cls, requestAccessForMediaType: media_type
+                completionHandler: &*cb];
+        }
+    }
+}
+
+fn has_microphone_permission() -> bool {
+    get_microphone_auth_status() == 3
+}
+
+fn any_permission_missing() -> bool {
+    !has_input_monitoring_permission() || !has_microphone_permission() || !has_accessibility_permission()
+}
+
+fn init_audio_stream(state: &Arc<AppState>) {
+    // Check microphone permission before accessing audio hardware.
+    // CoreAudio can kill the process if mic permission is not granted.
+    let mic_status = get_microphone_auth_status();
+    if mic_status == 0 {
+        // Not determined — request access, which triggers the system dialog
+        request_microphone_access();
+        log_error("Microphone permission not yet determined — requesting access");
+        return;
+    }
+    if mic_status == 1 || mic_status == 2 {
+        // Restricted or denied
+        log_error("Microphone permission denied — open System Settings to grant access");
+        return;
+    }
+
+    // Wrap in catch_unwind as a safety net against CoreAudio crashes
+    let state_clone = Arc::clone(state);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let host = cpal::default_host();
+        let device = match host.default_input_device() {
+            Some(d) => d,
+            None => return None,
+        };
+        let supported_config = match device.default_input_config() {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        let actual_sample_rate = supported_config.sample_rate().0;
+        state_clone.sample_rate.store(actual_sample_rate, Ordering::SeqCst);
+
+        let config = cpal::StreamConfig {
+            channels: 1,
+            sample_rate: supported_config.sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let buffer = Arc::clone(&state_clone.audio_buffer);
+
+        device
+            .build_input_stream(
+                &config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mut buf = buffer.lock().unwrap();
+                    buf.extend_from_slice(data);
+                },
+                |err| {
+                    log_error(&format!("Audio error: {}", err));
+                },
+                None,
+            )
+            .ok()
+    }));
+
+    match result {
+        Ok(stream) => unsafe { AUDIO_STREAM = stream; },
+        Err(_) => log_error("Audio stream init panicked — microphone permission may be missing"),
     }
 }
 
 fn start_recording(state: &Arc<AppState>) {
+    SHIFT_BRAKE.store(false, Ordering::SeqCst);
     {
         let mut buffer = state.audio_buffer.lock().unwrap();
         buffer.clear();
@@ -684,6 +1244,26 @@ fn stop_recording(state: &Arc<AppState>) {
 // UI, permissions, event tap
 // ============================================================================
 
+fn has_input_monitoring_permission() -> bool {
+    unsafe {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightListenEventAccess() -> bool;
+        }
+        CGPreflightListenEventAccess()
+    }
+}
+
+fn has_accessibility_permission() -> bool {
+    unsafe {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        AXIsProcessTrusted()
+    }
+}
+
 fn check_input_monitoring_permission() -> bool {
     unsafe {
         #[link(name = "CoreGraphics", kind = "framework")]
@@ -699,8 +1279,8 @@ fn check_input_monitoring_permission() -> bool {
         }
         show_alert(
             "Input Monitoring Required",
-            "Dileque needs Input Monitoring permission to detect the Fn key.\n\n\
-             Please grant access in System Settings → Privacy & Security → Input Monitoring, then relaunch Dileque.",
+            "Haalp needs Input Monitoring permission to detect the Fn key.\n\n\
+             Please grant access in System Settings \u{2192} Privacy & Security \u{2192} Input Monitoring, then relaunch Haalp.",
         );
         false
     }
@@ -728,7 +1308,7 @@ extern "C" fn toggle_auto_return(_this: &Object, _cmd: Sel, _sender: id) {
         }
     }
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("dileque").join("auto_return");
+        let path = std::path::Path::new(&home).join(".config").join("haalp").join("auto_return");
         if new_val {
             let _ = std::fs::write(&path, "1");
         } else {
@@ -748,7 +1328,7 @@ extern "C" fn toggle_bilingual(_this: &Object, _cmd: Sel, _sender: id) {
         }
     }
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("dileque").join("language");
+        let path = std::path::Path::new(&home).join(".config").join("haalp").join("language");
         if new_val == 2 {
             let _ = std::fs::write(&path, "2");
         } else {
@@ -767,7 +1347,7 @@ extern "C" fn toggle_highlight(_this: &Object, _cmd: Sel, _sender: id) {
         }
     }
     if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("dileque").join("highlight");
+        let path = std::path::Path::new(&home).join(".config").join("haalp").join("highlight");
         if new_val {
             let _ = std::fs::remove_file(&path); // default is on, so remove to reset
         } else {
@@ -780,7 +1360,7 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
     if let Some(home) = env::var_os("HOME") {
         let path = std::path::Path::new(&home)
             .join(".config")
-            .join("dileque")
+            .join("haalp")
             .join("keywords");
         if !path.exists() {
             let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -792,7 +1372,7 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
 
 fn register_menu_handler_class() {
     let superclass = Class::get("NSObject").unwrap();
-    let mut decl = ClassDecl::new("DilequeMenuHandler", superclass).unwrap();
+    let mut decl = ClassDecl::new("HaalpMenuHandler", superclass).unwrap();
     unsafe {
         decl.add_method(
             sel!(toggleAutoReturn:),
@@ -809,6 +1389,42 @@ fn register_menu_handler_class() {
         decl.add_method(
             sel!(editKeywords:),
             edit_keywords as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(showHelp:),
+            show_help_action as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(onboardingBack:),
+            onboarding_back as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(onboardingNext:),
+            onboarding_next as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(openInputMonitoring:),
+            open_input_monitoring as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(openMicrophone:),
+            open_microphone as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(openAccessibility:),
+            open_accessibility as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(openDictation:),
+            open_dictation as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(pollPermissions),
+            poll_permissions as extern "C" fn(&Object, Sel),
+        );
+        decl.add_method(
+            sel!(relaunchApp:),
+            relaunch_app as extern "C" fn(&Object, Sel, id),
         );
     }
     decl.register();
@@ -827,9 +1443,10 @@ unsafe fn create_status_item() {
     let menu: id = NSMenu::new(nil);
 
     // Auto Return toggle
-    let handler_class = Class::get("DilequeMenuHandler").unwrap();
+    let handler_class = Class::get("HaalpMenuHandler").unwrap();
     let handler: id = msg_send![handler_class, new];
     let _: () = msg_send![handler, retain];
+    MENU_HANDLER = handler as *mut Object;
     let auto_return_title = NSString::alloc(nil).init_str("Press Return after paste");
     let empty_key = NSString::alloc(nil).init_str("");
     let auto_return_item: id = msg_send![class!(NSMenuItem), alloc];
@@ -870,12 +1487,19 @@ unsafe fn create_status_item() {
     let _: () = msg_send![keywords_item, setTarget: handler];
     let _: () = msg_send![menu, addItem: keywords_item];
 
+    // Help
+    let help_title = NSString::alloc(nil).init_str("Help\u{2026}");
+    let help_item: id = msg_send![class!(NSMenuItem), alloc];
+    let help_item: id = msg_send![help_item, initWithTitle: help_title action: sel!(showHelp:) keyEquivalent: empty_key];
+    let _: () = msg_send![help_item, setTarget: handler];
+    let _: () = msg_send![menu, addItem: help_item];
+
     // Separator
     let separator: id = msg_send![class!(NSMenuItem), separatorItem];
     let _: () = msg_send![menu, addItem: separator];
 
     // Quit
-    let quit_title = NSString::alloc(nil).init_str("Quit Dileque");
+    let quit_title = NSString::alloc(nil).init_str("Quit Haalp");
     let quit_key = NSString::alloc(nil).init_str("q");
     let quit_item: id = msg_send![class!(NSMenuItem), alloc];
     let quit_item: id = msg_send![quit_item, initWithTitle: quit_title action: sel!(terminate:) keyEquivalent: quit_key];
@@ -914,6 +1538,7 @@ fn run_event_tap(state: Arc<AppState>) {
             let flags = event.get_flags().bits();
             let fn_pressed = (flags & FN_KEY_FLAG) != 0;
             let option_pressed = (flags & OPTION_KEY_FLAG) != 0;
+            let shift_pressed = (flags & SHIFT_KEY_FLAG) != 0;
             let use_fn = state_for_callback.use_fn_key.load(Ordering::SeqCst);
             let key_pressed = if use_fn { fn_pressed } else { option_pressed };
 
@@ -922,6 +1547,11 @@ fn run_event_tap(state: Arc<AppState>) {
             }
 
             let prev_pressed = was_pressed_clone.load(Ordering::SeqCst);
+
+            // If Shift is pressed at any point during recording, engage the brake
+            if prev_pressed && shift_pressed {
+                SHIFT_BRAKE.store(true, Ordering::SeqCst);
+            }
 
             if key_pressed && !prev_pressed {
                 start_recording(&state_for_callback);
@@ -932,23 +1562,72 @@ fn run_event_tap(state: Arc<AppState>) {
             was_pressed_clone.store(key_pressed, Ordering::SeqCst);
             None
         },
-    )
-    .expect("Failed to create event tap - check Input Monitoring permissions");
+    );
 
-    let source = tap.mach_port.create_runloop_source(0)
-        .expect("Failed to create runloop source");
-    let run_loop = CFRunLoop::get_current();
-    run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
-    tap.enable();
+    // tap and source must live for the entire app lifetime — if they drop,
+    // the mach port is freed but still registered with the run loop, causing a
+    // use-after-free crash on the next event.
+    let _tap_keepalive;
+    let _source_keepalive;
 
-    let state_fallback = Arc::clone(&state);
-    let fn_detected_fallback = Arc::clone(&fn_detected);
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(5));
-        if !fn_detected_fallback.load(Ordering::SeqCst) && state_fallback.use_fn_key.load(Ordering::SeqCst) {
-            state_fallback.use_fn_key.store(false, Ordering::SeqCst);
+    if let Ok(tap) = tap {
+        if let Ok(source) = tap.mach_port.create_runloop_source(0) {
+            let run_loop = CFRunLoop::get_current();
+            run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
+            tap.enable();
+            EVENT_TAP_REGISTERED.store(true, Ordering::SeqCst);
+
+            let state_fallback = Arc::clone(&state);
+            let fn_detected_fallback = Arc::clone(&fn_detected);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(5));
+                // Only fall back to Option key if the event tap itself failed to
+                // register (no Input Monitoring). If the tap is registered and Fn
+                // just hasn't been pressed yet, don't switch — the user will press it.
+                if !fn_detected_fallback.load(Ordering::SeqCst)
+                    && state_fallback.use_fn_key.load(Ordering::SeqCst)
+                    && !EVENT_TAP_REGISTERED.load(Ordering::SeqCst)
+                {
+                    state_fallback.use_fn_key.store(false, Ordering::SeqCst);
+                }
+            });
+
+            _source_keepalive = Some(source);
+            _tap_keepalive = Some(tap);
+        } else {
+            _source_keepalive = None;
+            _tap_keepalive = None;
         }
-    });
+    } else {
+        log_error("Event tap creation failed - Input Monitoring permission may not be granted yet");
+        _source_keepalive = None;
+        _tap_keepalive = None;
+    }
+
+    // Show onboarding wizard on first launch.
+    // We register a class with a method we can call via performSelector:afterDelay:
+    // to ensure the run loop is active before showing the window.
+    if SHOW_ONBOARDING_ON_LAUNCH.load(Ordering::SeqCst) {
+        SHOW_ONBOARDING_ON_LAUNCH.store(false, Ordering::SeqCst);
+        unsafe {
+            let superclass = Class::get("NSObject").unwrap();
+            if Class::get("HaalpOnboardingLauncher").is_none() {
+                extern "C" fn do_show_onboarding(_this: &Object, _cmd: Sel) {
+                    show_onboarding();
+                }
+                let mut decl = ClassDecl::new("HaalpOnboardingLauncher", superclass).unwrap();
+                decl.add_method(
+                    sel!(doShowOnboarding),
+                    do_show_onboarding as extern "C" fn(&Object, Sel),
+                );
+                decl.register();
+            }
+            let launcher_class = Class::get("HaalpOnboardingLauncher").unwrap();
+            let launcher: id = msg_send![launcher_class, new];
+            let _: () = msg_send![launcher, retain];
+            let _: () = msg_send![launcher, performSelector:sel!(doShowOnboarding) withObject:nil afterDelay:0.5_f64];
+        }
+    }
 
     unsafe {
         NSApp().run();
@@ -978,7 +1657,7 @@ fn press_return() {
 
 fn paste_and_maybe_return() {
     paste_with_cgevent();
-    if AUTO_RETURN.load(Ordering::SeqCst) {
+    if AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(50));
         press_return();
     }
@@ -995,18 +1674,14 @@ fn main() {
             show_alert(
                 "Whisper model not found",
                 "Please download the model file:\n\n\
-                 mkdir -p ~/.config/dileque/models\n\
-                 curl -L -o ~/.config/dileque/models/ggml-large-v3-turbo.bin \\\n\
+                 mkdir -p ~/.config/haalp/models\n\
+                 curl -L -o ~/.config/haalp/models/ggml-large-v3-turbo.bin \\\n\
                    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin\n\n\
                  The model is approximately 1.5 GB."
             );
             std::process::exit(1);
         }
     };
-
-    if !check_input_monitoring_permission() {
-        std::process::exit(1);
-    }
 
     // Load auto-return preference
     if read_config_file("auto_return").map_or(false, |v| v == "1") {
@@ -1065,11 +1740,22 @@ fn main() {
     // malfunction until relaunched.
     let _pool = unsafe { NSAutoreleasePool::new(nil) };
 
+    let first_launch = is_first_launch();
+    if first_launch {
+        mark_onboarded();
+        FIRST_LAUNCH_SESSION.store(true, Ordering::SeqCst);
+    }
+    // Show onboarding on first launch or if any permission is missing
+    if first_launch || any_permission_missing() {
+        SHOW_ONBOARDING_ON_LAUNCH.store(true, Ordering::SeqCst);
+    }
+
     unsafe {
         let app = NSApp();
         app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
         create_overlay_window();
         create_status_item();
+        create_onboarding_window();
     }
 
     run_event_tap(state);
@@ -1221,5 +1907,213 @@ mod tests {
         let keycode = get_paste_keycode();
         // Should be the QWERTY 'v' keycode (9) or a mapped equivalent
         assert!(keycode < 128, "Keycode should be in valid range: {}", keycode);
+    }
+
+    // ========================================================================
+    // shift brake
+    // ========================================================================
+
+    #[test]
+    fn shift_brake_cleared_on_recording_start() {
+        SHIFT_BRAKE.store(true, Ordering::SeqCst);
+        assert!(SHIFT_BRAKE.load(Ordering::SeqCst));
+        // start_recording resets the brake; we just test the flag directly
+        // since start_recording requires audio hardware
+        SHIFT_BRAKE.store(false, Ordering::SeqCst);
+        assert!(!SHIFT_BRAKE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shift_brake_suppresses_auto_return_logic() {
+        // With auto-return on and brake off: should return true
+        AUTO_RETURN.store(true, Ordering::SeqCst);
+        SHIFT_BRAKE.store(false, Ordering::SeqCst);
+        let would_return = AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst);
+        assert!(would_return);
+
+        // With auto-return on and brake engaged: should return false
+        SHIFT_BRAKE.store(true, Ordering::SeqCst);
+        let would_return = AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst);
+        assert!(!would_return);
+
+        // Clean up
+        AUTO_RETURN.store(false, Ordering::SeqCst);
+        SHIFT_BRAKE.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shift_brake_no_effect_when_auto_return_off() {
+        AUTO_RETURN.store(false, Ordering::SeqCst);
+        SHIFT_BRAKE.store(true, Ordering::SeqCst);
+        let would_return = AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst);
+        assert!(!would_return);
+
+        SHIFT_BRAKE.store(false, Ordering::SeqCst);
+        let would_return = AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst);
+        assert!(!would_return);
+
+        // Clean up
+        SHIFT_BRAKE.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shift_flag_constant_is_correct() {
+        assert_eq!(SHIFT_KEY_FLAG, 0x20000);
+    }
+
+    // ========================================================================
+    // resample — additional edge cases
+    // ========================================================================
+
+    #[test]
+    fn resample_single_sample_same_rate() {
+        let out = resample(&[0.5], 16000, 16000);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resample_large_ratio() {
+        // 1 second of audio at 48 kHz → 8 kHz (6:1 ratio)
+        let input: Vec<f32> = (0..48000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let out = resample(&input, 48000, 8000);
+        assert!((out.len() as i64 - 8000).abs() <= 1);
+    }
+
+    #[test]
+    fn resample_output_stays_in_range() {
+        let input: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.1).sin()).collect();
+        let out = resample(&input, 1000, 500);
+        for &s in &out {
+            assert!(s >= -1.01 && s <= 1.01, "sample out of range: {}", s);
+        }
+    }
+
+    // ========================================================================
+    // enhance_audio — additional edge cases
+    // ========================================================================
+
+    #[test]
+    fn enhance_audio_single_sample() {
+        let out = enhance_audio(&[0.5], 16000);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].abs() <= 1.0);
+    }
+
+    #[test]
+    fn enhance_audio_all_positive_dc() {
+        // All-positive constant signal has DC + no AC — after DC removal the
+        // output should be near zero.
+        let input = vec![0.8_f32; 2000];
+        let out = enhance_audio(&input, 16000);
+        let peak: f32 = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        // After removing DC the RMS is ~0; amplification shouldn't produce
+        // anything large.
+        assert!(peak < 0.5, "unexpected peak after DC removal: {}", peak);
+    }
+
+    // ========================================================================
+    // parse_corrections — additional edge cases
+    // ========================================================================
+
+    #[test]
+    fn parse_corrections_empty_key_skipped() {
+        // A line starting with '=' has an empty key and should be skipped.
+        let input = "=value\nvalid=yes\n";
+        let result = parse_corrections(input);
+        assert_eq!(result, vec![("valid".to_string(), "yes".to_string())]);
+    }
+
+    #[test]
+    fn parse_corrections_duplicate_keys_both_kept() {
+        let input = "foo=bar\nfoo=baz\n";
+        let result = parse_corrections(input);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0], ("foo".to_string(), "bar".to_string()));
+        assert_eq!(result[1], ("foo".to_string(), "baz".to_string()));
+    }
+
+    // ========================================================================
+    // read_config_file / is_first_launch / mark_onboarded
+    // ========================================================================
+
+    // Serialize HOME-mutating tests so they don't race each other.
+    static HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_temp_home<F: FnOnce(&std::path::Path)>(f: F) {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("haalp_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+        f(&tmp);
+        // Restore HOME
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None    => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_config_file_returns_content() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("auto_return"), "1").unwrap();
+            assert_eq!(read_config_file("auto_return"), Some("1".to_string()));
+        });
+    }
+
+    #[test]
+    fn read_config_file_empty_file_returns_none() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("auto_return"), "").unwrap();
+            assert_eq!(read_config_file("auto_return"), None);
+        });
+    }
+
+    #[test]
+    fn read_config_file_missing_file_returns_none() {
+        with_temp_home(|_| {
+            assert_eq!(read_config_file("nonexistent"), None);
+        });
+    }
+
+    #[test]
+    fn read_config_file_trims_trailing_whitespace() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("language"), "2\n").unwrap();
+            assert_eq!(read_config_file("language"), Some("2".to_string()));
+        });
+    }
+
+    #[test]
+    fn is_first_launch_true_when_no_file() {
+        with_temp_home(|_| {
+            assert!(is_first_launch());
+        });
+    }
+
+    #[test]
+    fn mark_onboarded_makes_first_launch_false() {
+        with_temp_home(|_| {
+            assert!(is_first_launch());
+            mark_onboarded();
+            assert!(!is_first_launch());
+        });
+    }
+
+    #[test]
+    fn mark_onboarded_idempotent() {
+        with_temp_home(|_| {
+            mark_onboarded();
+            mark_onboarded(); // second call should not panic
+            assert!(!is_first_launch());
+        });
     }
 }

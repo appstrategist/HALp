@@ -1,5 +1,5 @@
 [package]
-name = "dileque"
+name = "haalp"
 version = "0.5.0"
 edition = "2021"
 description = "Hold Fn key, speak, paste transcribed text — local Whisper transcription"
@@ -11,6 +11,9 @@ cocoa = "0.26"
 objc = "0.2"
 core-foundation = "0.10"
 core-graphics = "0.24"
+
+# ObjC blocks (for AVCaptureDevice completion handler)
+block = "0.1"
 
 # Audio
 cpal = "0.15"
