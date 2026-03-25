@@ -34,6 +34,12 @@ cp target/release/haalp "$INSTALL_DIR/Contents/MacOS/"
 cp Info.plist "$INSTALL_DIR/Contents/"
 cp AppIcon.icns "$INSTALL_DIR/Contents/Resources/"
 
+# Bundle notification sounds
+if [ -d "sounds" ]; then
+    mkdir -p "$INSTALL_DIR/Contents/Resources/sounds"
+    cp sounds/*.wav "$INSTALL_DIR/Contents/Resources/sounds/"
+fi
+
 echo "Signing app..."
 codesign --force --deep --sign "$CERT_NAME" \
     --entitlements entitlements.plist \

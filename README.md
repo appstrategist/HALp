@@ -1,10 +1,30 @@
 # Haalp
 
-A macOS menu bar app for voice-to-text. Hold Fn, speak, release — transcribed text is pasted into whatever app you're using. Runs entirely offline using [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) via [whisper.cpp](https://github.com/ggerganov/whisper.cpp). No cloud APIs, no API keys, no costs.
+A macOS menu bar app for voice-to-text and AI completion notifications. Hold Fn, speak, release — transcribed text is pasted into whatever app you're using. Plus, get notified when Claude Desktop finishes responding.
+
+Runs entirely offline using [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) via [whisper.cpp](https://github.com/ggerganov/whisper.cpp). No cloud APIs, no API keys, no costs.
 
 Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik), which uses Deepgram/Groq cloud APIs. Haalp replaces those with fully local transcription powered by whisper.cpp with Metal GPU acceleration.
 
+## Features
+
+**Voice-to-Text**
+- Hold Fn, speak, release — text is pasted into the active app
+- Local Whisper transcription with Metal GPU acceleration
+- Orange text field highlight while recording
+- Bilingual mode (English/Spanish auto-detection)
+- Custom keywords and post-transcription corrections
+
+**AI Watcher**
+- Detects when Claude Desktop finishes responding
+- Notifies you via sound, desktop notification, menu bar flash, and dock bounce
+- Only activates when you switch away from Claude — no notification if you're already looking
+- Privacy-first: monitors window title and UI change frequency, never reads content
+- 30-second cooldown between notifications to avoid spam
+
 ## How it works
+
+### Voice
 
 - **Hold Fn** and speak — the 🟠 icon turns 🔴 while recording
 - **Release Fn** — audio is transcribed locally and pasted into the active text field
@@ -13,6 +33,13 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 - Supports English and Spanish (toggle bilingual mode in the menu)
 - **Hold Shift** while recording to prevent auto-submit (when auto-Return is enabled)
 - Falls back to the **Option key** if Fn is not detected after 5 seconds
+
+### AI Watcher
+
+1. You send a prompt to Claude Desktop and switch to another app
+2. Haalp monitors Claude's window title for the bell icon (🔔) and tracks UI change frequency
+3. When the title changes or UI activity stops for 2+ seconds after activity, Haalp fires notifications
+4. If you switch back to Claude before it finishes, notifications are suppressed
 
 ## Requirements
 
@@ -70,27 +97,57 @@ Haalp needs three macOS permissions:
 |------------|---------|
 | **Input Monitoring** | Detect only when you hold the Fn key |
 | **Microphone** | Record your voice while Fn is held |
-| **Accessibility** | Paste transcribed text and highlight the active text field |
+| **Accessibility** | Paste transcribed text, highlight the active text field, and monitor AI app window titles |
 
 You also need to **disable macOS Dictation**, which captures the Fn key and prevents Haalp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
 
-## Menu bar options
+## Menu bar
 
-Click the 🟠 icon in the menu bar to access:
+Click the 🟠 icon in the menu bar:
+
+```
+🟠 Haalp
+├── Voice ▸
+│   ├── ✓ Press Return after paste
+│   ├── ✓ Bilingual
+│   ├── ✓ Highlight text field
+│   └── Edit Keywords…
+├── AI Watcher ▸
+│   ├── ✓ Enabled
+│   ├── ✓ Claude Desktop
+│   ├── ─────────
+│   ├── ✓ Sound
+│   ├── ✓ Desktop notification
+│   ├── ✓ Menu bar flash
+│   └── ✓ Dock bounce
+├── ─────────
+├── Help…
+├── ─────────
+└── Quit Haalp
+```
+
+### Voice options
 
 - **Press Return after paste** — automatically presses Return after pasting (useful for chat apps). Hold **Shift** while recording to suppress auto-return for a single recording.
 - **Bilingual** — enable auto-detection of English and Spanish (off by default for faster transcription)
 - **Highlight text field** — shows an orange glow around the active text field while recording, visible even in full-screen mode (on by default; disable to use a small dot overlay instead)
-- **Edit Keywords...** — add custom vocabulary to improve transcription accuracy
-- **Help...** — reopen the onboarding wizard to review permissions and tips
-- **Quit Haalp**
+- **Edit Keywords…** — add custom vocabulary to improve transcription accuracy
+
+### AI Watcher options
+
+- **Enabled** — turn the watcher on/off (on by default)
+- **Claude Desktop** — currently the only supported app (v1)
+- **Sound** — play a notification tone when Claude finishes
+- **Desktop notification** — show a native macOS notification
+- **Menu bar flash** — briefly change the icon from 🟠 to 🟢
+- **Dock bounce** — bounce the dock icon to pull attention
 
 ## Custom keywords
 
 Add words the transcription engine often gets wrong — proper nouns, technical terms, jargon:
 
 ```bash
-# Edit via menu bar > "Edit Keywords...", or directly:
+# Edit via menu bar > Voice > "Edit Keywords…", or directly:
 cat > ~/.config/haalp/keywords << 'EOF'
 # One term per line
 Anthropic
@@ -129,6 +186,11 @@ All config lives in `~/.config/haalp/`:
 | `highlight` | Contains "0" to disable text field highlighting |
 | `corrections` | Post-transcription find/replace pairs (`from=to`, one per line) |
 | `onboarded` | Marker file created after first-launch wizard |
+| `watcher` | Contains "0" to disable AI Watcher (on by default) |
+| `watcher_sound` | Contains "0" to disable sound notification |
+| `watcher_desktop` | Contains "0" to disable desktop notification |
+| `watcher_flash` | Contains "0" to disable menu bar flash |
+| `watcher_bounce` | Contains "0" to disable dock bounce |
 | `error.log` | Error log (created on errors) |
 
 ## How it differs from FnKey
@@ -142,19 +204,31 @@ All config lives in `~/.config/haalp/`:
 | **GPU acceleration** | N/A | Metal (Apple Silicon) |
 | **Internet required** | Yes | No |
 | **Visual feedback** | Menu bar icon only | Orange text field highlight + menu bar icon |
+| **AI notifications** | No | Detects when Claude Desktop finishes |
 | **Setup** | Manual | Guided onboarding wizard |
+
+## Privacy
+
+Haalp is completely offline and local. Nothing leaves your machine.
+
+- **No network calls** — no analytics, no telemetry, no phone-home
+- **Microphone** — only active while you hold Fn (yellow macOS indicator confirms this)
+- **AI Watcher** — monitors window title text and UI change frequency only, never reads conversation content
+- **Zero runtime dependencies** — no supply chain risk
 
 ## Known limitations
 
 - **Slight recording delay**: There's a brief moment when you start speaking before audio capture begins. This is a deliberate tradeoff — eliminating it would require the mic to be always active. The current design prioritizes privacy.
 - **Short utterances**: Very short or unclear speech (under ~1 second) may not produce output.
 - **Nonsense words**: Whisper maps audio to real language, so gibberish won't transcribe well.
+- **AI Watcher**: Currently only supports Claude Desktop. Detection relies on window title changes and UI activity — if Claude's UI behavior changes in an update, detection may need adjustment.
 
 ## Credits
 
 - Original [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik)
 - [whisper.cpp](https://github.com/ggerganov/whisper.cpp) by [@ggerganov](https://github.com/ggerganov)
 - [whisper-rs](https://github.com/tazz4843/whisper-rs) Rust bindings
+- Notification sounds from [cuue](https://github.com/appstrategist/cuue)
 
 ## License
 

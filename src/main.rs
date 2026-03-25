@@ -147,6 +147,18 @@ static HIGHLIGHT_MODE: AtomicBool = AtomicBool::new(true);
 static mut HIGHLIGHT_ITEM: *mut Object = std::ptr::null_mut();
 static mut OVERLAY_WINDOW: *mut Object = std::ptr::null_mut();
 
+// AI Watcher state
+static WATCHER_ENABLED: AtomicBool = AtomicBool::new(true);
+static WATCHER_SOUND: AtomicBool = AtomicBool::new(true);
+static WATCHER_DESKTOP: AtomicBool = AtomicBool::new(true);
+static WATCHER_FLASH: AtomicBool = AtomicBool::new(true);
+static WATCHER_BOUNCE: AtomicBool = AtomicBool::new(true);
+static mut WATCHER_ENABLED_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SOUND_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_DESKTOP_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_FLASH_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_BOUNCE_ITEM: *mut Object = std::ptr::null_mut();
+
 // Onboarding wizard
 static mut ONBOARDING_WINDOW: *mut Object = std::ptr::null_mut();
 static mut ONBOARDING_STEP: u8 = 0;
@@ -252,6 +264,48 @@ fn log_error(msg: &str) {
     eprintln!("[haalp] {}", msg);
 }
 
+fn get_sound_path(name: &str) -> Option<std::path::PathBuf> {
+    // 1. Check bundled sounds in app bundle Resources
+    let bundle_path = std::path::Path::new("/Applications/Haalp.app/Contents/Resources/sounds")
+        .join(format!("{}.wav", name));
+    if bundle_path.exists() {
+        return Some(bundle_path);
+    }
+    // 2. Check sounds dir next to binary (dev mode)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            // cargo build: target/release/haalp → ../../sounds/
+            let dev_path = parent.join("../../sounds").join(format!("{}.wav", name));
+            if dev_path.exists() {
+                return Some(dev_path.canonicalize().unwrap_or(dev_path));
+            }
+        }
+    }
+    // 3. Check system sounds (macOS)
+    for ext in &["aiff", "wav", "mp3"] {
+        let sys_path = std::path::Path::new("/System/Library/Sounds")
+            .join(format!("{}.{}", name, ext));
+        if sys_path.exists() {
+            return Some(sys_path);
+        }
+    }
+    None
+}
+
+fn play_sound(name: &str, volume: f32) {
+    if let Some(path) = get_sound_path(name) {
+        let vol_str = format!("{:.2}", volume.clamp(0.0, 1.0));
+        let _ = std::process::Command::new("afplay")
+            .arg("-v")
+            .arg(&vol_str)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 fn show_notification(msg: &str) {
     unsafe {
         let _pool = NSAutoreleasePool::new(nil);
@@ -263,6 +317,254 @@ fn show_notification(msg: &str) {
         let _: () = msg_send![notification, setInformativeText: body];
         let _: () = msg_send![center, deliverNotification: notification];
     }
+}
+
+// ============================================================================
+// AI Watcher — idle detector and notification
+// ============================================================================
+
+const WATCHER_IDLE_TIMEOUT_MS: u64 = 2000;
+const WATCHER_MIN_ACTIVITY_MS: u64 = 1000;
+const WATCHER_COOLDOWN_MS: u64 = 30_000;
+const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WatcherState {
+    Idle,
+    Active,
+}
+
+struct WatcherIdleDetector {
+    state: WatcherState,
+    active_start: std::time::Instant,
+    last_event: std::time::Instant,
+}
+
+impl WatcherIdleDetector {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            state: WatcherState::Idle,
+            active_start: now,
+            last_event: now,
+        }
+    }
+
+    /// Record a UI change event. Returns true if this is the first activity.
+    fn on_event(&mut self) -> bool {
+        let first = self.state == WatcherState::Idle;
+        if first {
+            self.state = WatcherState::Active;
+            self.active_start = std::time::Instant::now();
+        }
+        self.last_event = std::time::Instant::now();
+        first
+    }
+
+    /// Check if idle timeout has elapsed since last event.
+    /// Returns true if we should fire a completion notification.
+    fn check_idle(&mut self) -> bool {
+        if self.state != WatcherState::Active {
+            return false;
+        }
+        let elapsed_since_event = self.last_event.elapsed().as_millis() as u64;
+        if elapsed_since_event >= WATCHER_IDLE_TIMEOUT_MS {
+            let active_duration = self.active_start.elapsed().as_millis() as u64;
+            self.state = WatcherState::Idle;
+            return active_duration >= WATCHER_MIN_ACTIVITY_MS;
+        }
+        false
+    }
+
+    fn reset(&mut self) {
+        self.state = WatcherState::Idle;
+    }
+}
+
+/// Fire all enabled notification channels for AI completion.
+fn notify_ai_complete() {
+    if WATCHER_SOUND.load(Ordering::SeqCst) {
+        play_sound("tone", 0.8);
+    }
+    if WATCHER_DESKTOP.load(Ordering::SeqCst) {
+        show_notification("Claude is done");
+    }
+    if WATCHER_FLASH.load(Ordering::SeqCst) {
+        // Flash menu bar icon: 🟢 for 5 seconds, then back to 🟠
+        unsafe {
+            if !STATUS_ITEM.is_null() {
+                let done_title = NSString::alloc(nil).init_str("🟢");
+                let button: id = msg_send![STATUS_ITEM as id, button];
+                let _: () = msg_send![button, setTitle: done_title];
+            }
+        }
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(5));
+            unsafe {
+                if !STATUS_ITEM.is_null() {
+                    let _pool = NSAutoreleasePool::new(nil);
+                    let orig_title = NSString::alloc(nil).init_str("🟠");
+                    let button: id = msg_send![STATUS_ITEM as id, button];
+                    let _: () = msg_send![button, setTitle: orig_title];
+                }
+            }
+        });
+    }
+    if WATCHER_BOUNCE.load(Ordering::SeqCst) {
+        unsafe {
+            let _: () = msg_send![NSApp(), requestUserAttention: 0_i64]; // NSInformationalRequest
+        }
+    }
+}
+
+/// Get the bundle identifier of the frontmost application.
+fn get_frontmost_bundle_id() -> Option<String> {
+    unsafe {
+        let _pool = NSAutoreleasePool::new(nil);
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let front_app: id = msg_send![workspace, frontmostApplication];
+        if front_app == nil {
+            return None;
+        }
+        let bundle_id: id = msg_send![front_app, bundleIdentifier];
+        if bundle_id == nil {
+            return None;
+        }
+        let c_str: *const std::os::raw::c_char = msg_send![bundle_id, UTF8String];
+        if c_str.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(c_str).to_string_lossy().into_owned())
+    }
+}
+
+/// Check if Claude Desktop is running (even if not frontmost).
+fn is_claude_running() -> bool {
+    unsafe {
+        let _pool = NSAutoreleasePool::new(nil);
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let apps: id = msg_send![workspace, runningApplications];
+        let count: usize = msg_send![apps, count];
+        let target = CLAUDE_BUNDLE_ID;
+        for i in 0..count {
+            let app: id = msg_send![apps, objectAtIndex: i];
+            let bundle_id: id = msg_send![app, bundleIdentifier];
+            if bundle_id == nil {
+                continue;
+            }
+            let c_str: *const std::os::raw::c_char = msg_send![bundle_id, UTF8String];
+            if c_str.is_null() {
+                continue;
+            }
+            let bid = std::ffi::CStr::from_ptr(c_str).to_string_lossy();
+            if bid == target {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Get Claude Desktop's window title via osascript (reliable, no extra permissions).
+fn get_claude_title_osascript() -> Option<String> {
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(r#"tell application "System Events"
+    set appList to every process whose bundle identifier is "com.anthropic.claudefordesktop"
+    if (count of appList) > 0 then
+        tell (first item of appList)
+            if (count of windows) > 0 then
+                return name of front window
+            end if
+        end tell
+    end if
+    return ""
+end tell"#)
+        .output()
+        .ok()?;
+    let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if title.is_empty() { None } else { Some(title) }
+}
+
+/// Start the AI Watcher background thread.
+fn start_watcher_thread() {
+    thread::spawn(|| {
+        let mut detector = WatcherIdleDetector::new();
+        let mut last_title: Option<String> = None;
+        let mut cooldown_until = std::time::Instant::now();
+        let mut was_away = false;
+
+        loop {
+            thread::sleep(Duration::from_millis(1000));
+
+            if !WATCHER_ENABLED.load(Ordering::SeqCst) {
+                detector.reset();
+                last_title = None;
+                was_away = false;
+                continue;
+            }
+
+            // Check if Claude Desktop is running
+            if !is_claude_running() {
+                detector.reset();
+                last_title = None;
+                was_away = false;
+                continue;
+            }
+
+            // Check if user is away from Claude
+            let frontmost = get_frontmost_bundle_id().unwrap_or_default();
+            let user_in_claude = frontmost == CLAUDE_BUNDLE_ID;
+
+            if user_in_claude {
+                // User is looking at Claude — reset detector, mark as not away
+                detector.reset();
+                last_title = None;
+                was_away = false;
+                continue;
+            }
+
+            // User is away from Claude
+            was_away = true;
+
+            // Check cooldown
+            if std::time::Instant::now() < cooldown_until {
+                continue;
+            }
+
+            // Signal A: Check window title for bell icon
+            let current_title = get_claude_title_osascript();
+            let title_changed = current_title != last_title;
+
+            if title_changed {
+                // Title changed → UI activity
+                detector.on_event();
+
+                // Check for bell icon in title (Claude shows 🔔 when done)
+                if let Some(ref title) = current_title {
+                    if title.contains('🔔') || title.contains('\u{1F514}') {
+                        // Bell icon detected — notify immediately
+                        if was_away {
+                            notify_ai_complete();
+                            cooldown_until = std::time::Instant::now()
+                                + Duration::from_millis(WATCHER_COOLDOWN_MS);
+                            detector.reset();
+                            last_title = current_title;
+                            continue;
+                        }
+                    }
+                }
+                last_title = current_title;
+            }
+
+            // Signal B: Check idle timeout (title stopped changing after activity)
+            if detector.check_idle() && was_away {
+                notify_ai_complete();
+                cooldown_until = std::time::Instant::now()
+                    + Duration::from_millis(WATCHER_COOLDOWN_MS);
+            }
+        }
+    });
 }
 
 // ============================================================================
@@ -1370,6 +1672,42 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
     }
 }
 
+fn write_watcher_config(name: &str, enabled: bool) {
+    if let Some(home) = env::var_os("HOME") {
+        let path = std::path::Path::new(&home).join(".config").join("haalp").join(name);
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        if enabled {
+            let _ = std::fs::write(&path, "1");
+        } else {
+            let _ = std::fs::write(&path, "0");
+        }
+    }
+}
+
+macro_rules! watcher_toggle {
+    ($fn_name:ident, $flag:ident, $item:ident, $config:expr) => {
+        extern "C" fn $fn_name(_this: &Object, _cmd: Sel, _sender: id) {
+            let new_val = !$flag.load(Ordering::SeqCst);
+            $flag.store(new_val, Ordering::SeqCst);
+            unsafe {
+                if !$item.is_null() {
+                    let state: i64 = if new_val { 1 } else { 0 };
+                    let _: () = msg_send![$item as id, setState: state];
+                }
+            }
+            write_watcher_config($config, new_val);
+        }
+    };
+}
+
+watcher_toggle!(toggle_watcher_enabled, WATCHER_ENABLED, WATCHER_ENABLED_ITEM, "watcher");
+watcher_toggle!(toggle_watcher_sound, WATCHER_SOUND, WATCHER_SOUND_ITEM, "watcher_sound");
+watcher_toggle!(toggle_watcher_desktop, WATCHER_DESKTOP, WATCHER_DESKTOP_ITEM, "watcher_desktop");
+watcher_toggle!(toggle_watcher_flash, WATCHER_FLASH, WATCHER_FLASH_ITEM, "watcher_flash");
+watcher_toggle!(toggle_watcher_bounce, WATCHER_BOUNCE, WATCHER_BOUNCE_ITEM, "watcher_bounce");
+
+extern "C" fn do_nothing(_this: &Object, _cmd: Sel, _sender: id) {}
+
 fn register_menu_handler_class() {
     let superclass = Class::get("NSObject").unwrap();
     let mut decl = ClassDecl::new("HaalpMenuHandler", superclass).unwrap();
@@ -1426,8 +1764,51 @@ fn register_menu_handler_class() {
             sel!(relaunchApp:),
             relaunch_app as extern "C" fn(&Object, Sel, id),
         );
+        decl.add_method(
+            sel!(doNothing:),
+            do_nothing as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherEnabled:),
+            toggle_watcher_enabled as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSound:),
+            toggle_watcher_sound as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherDesktop:),
+            toggle_watcher_desktop as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherFlash:),
+            toggle_watcher_flash as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherBounce:),
+            toggle_watcher_bounce as extern "C" fn(&Object, Sel, id),
+        );
     }
     decl.register();
+}
+
+/// Helper: create an NSMenuItem with title, action, and target.
+unsafe fn make_menu_item(title: &str, action: Sel, target: id) -> id {
+    let empty_key = NSString::alloc(nil).init_str("");
+    let ns_title = NSString::alloc(nil).init_str(title);
+    let item: id = msg_send![class!(NSMenuItem), alloc];
+    let item: id = msg_send![item, initWithTitle: ns_title action: action keyEquivalent: empty_key];
+    let _: () = msg_send![item, setTarget: target];
+    item
+}
+
+/// Helper: create a checkmark menu item bound to an AtomicBool.
+unsafe fn make_toggle_item(title: &str, action: Sel, target: id, flag: &AtomicBool) -> id {
+    let item = make_menu_item(title, action, target);
+    if flag.load(Ordering::SeqCst) {
+        let _: () = msg_send![item, setState: 1_i64];
+    }
+    item
 }
 
 unsafe fn create_status_item() {
@@ -1440,65 +1821,86 @@ unsafe fn create_status_item() {
     let title = NSString::alloc(nil).init_str("🟠");
     let button: id = msg_send![status_item, button];
     let _: () = msg_send![button, setTitle: title];
-    let menu: id = NSMenu::new(nil);
 
-    // Auto Return toggle
     let handler_class = Class::get("HaalpMenuHandler").unwrap();
     let handler: id = msg_send![handler_class, new];
     let _: () = msg_send![handler, retain];
     MENU_HANDLER = handler as *mut Object;
-    let auto_return_title = NSString::alloc(nil).init_str("Press Return after paste");
-    let empty_key = NSString::alloc(nil).init_str("");
-    let auto_return_item: id = msg_send![class!(NSMenuItem), alloc];
-    let auto_return_item: id = msg_send![auto_return_item, initWithTitle: auto_return_title action: sel!(toggleAutoReturn:) keyEquivalent: empty_key];
-    let _: () = msg_send![auto_return_item, setTarget: handler];
-    if AUTO_RETURN.load(Ordering::SeqCst) {
-        let _: () = msg_send![auto_return_item, setState: 1_i64];
-    }
+
+    let menu: id = NSMenu::new(nil);
+
+    // ── Voice ▸ submenu ───────────────────────────────────────────────
+    let voice_submenu: id = NSMenu::new(nil);
+    let voice_submenu_title = NSString::alloc(nil).init_str("Voice");
+    let _: () = msg_send![voice_submenu, setTitle: voice_submenu_title];
+
+    let auto_return_item = make_toggle_item("Press Return after paste", sel!(toggleAutoReturn:), handler, &AUTO_RETURN);
     AUTO_RETURN_ITEM = auto_return_item as *mut Object;
-    let _: () = msg_send![menu, addItem: auto_return_item];
+    let _: () = msg_send![voice_submenu, addItem: auto_return_item];
 
-    // Bilingual toggle
-    let bilingual_title = NSString::alloc(nil).init_str("Bilingual");
-    let language_item: id = msg_send![class!(NSMenuItem), alloc];
-    let language_item: id = msg_send![language_item, initWithTitle: bilingual_title action: sel!(toggleBilingual:) keyEquivalent: empty_key];
-    let _: () = msg_send![language_item, setTarget: handler];
-    if LANGUAGE_MODE.load(Ordering::SeqCst) == 2 {
-        let _: () = msg_send![language_item, setState: 1_i64];
-    }
+    let language_item = make_toggle_item("Bilingual", sel!(toggleBilingual:), handler, &AtomicBool::new(LANGUAGE_MODE.load(Ordering::SeqCst) == 2));
     LANGUAGE_ITEM = language_item as *mut Object;
-    let _: () = msg_send![menu, addItem: language_item];
+    let _: () = msg_send![voice_submenu, addItem: language_item];
 
-    // Highlight text field toggle
-    let highlight_title = NSString::alloc(nil).init_str("Highlight text field");
-    let highlight_item: id = msg_send![class!(NSMenuItem), alloc];
-    let highlight_item: id = msg_send![highlight_item, initWithTitle: highlight_title action: sel!(toggleHighlight:) keyEquivalent: empty_key];
-    let _: () = msg_send![highlight_item, setTarget: handler];
-    if HIGHLIGHT_MODE.load(Ordering::SeqCst) {
-        let _: () = msg_send![highlight_item, setState: 1_i64];
-    }
+    let highlight_item = make_toggle_item("Highlight text field", sel!(toggleHighlight:), handler, &HIGHLIGHT_MODE);
     HIGHLIGHT_ITEM = highlight_item as *mut Object;
-    let _: () = msg_send![menu, addItem: highlight_item];
+    let _: () = msg_send![voice_submenu, addItem: highlight_item];
 
-    // Edit Keywords
-    let keywords_title = NSString::alloc(nil).init_str("Edit Keywords…");
-    let keywords_item: id = msg_send![class!(NSMenuItem), alloc];
-    let keywords_item: id = msg_send![keywords_item, initWithTitle: keywords_title action: sel!(editKeywords:) keyEquivalent: empty_key];
-    let _: () = msg_send![keywords_item, setTarget: handler];
-    let _: () = msg_send![menu, addItem: keywords_item];
+    let keywords_item = make_menu_item("Edit Keywords\u{2026}", sel!(editKeywords:), handler);
+    let _: () = msg_send![voice_submenu, addItem: keywords_item];
 
-    // Help
-    let help_title = NSString::alloc(nil).init_str("Help\u{2026}");
-    let help_item: id = msg_send![class!(NSMenuItem), alloc];
-    let help_item: id = msg_send![help_item, initWithTitle: help_title action: sel!(showHelp:) keyEquivalent: empty_key];
-    let _: () = msg_send![help_item, setTarget: handler];
-    let _: () = msg_send![menu, addItem: help_item];
+    let voice_menu_item = make_menu_item("Voice", sel!(doNothing:), handler);
+    let _: () = msg_send![voice_menu_item, setSubmenu: voice_submenu];
+    let _: () = msg_send![menu, addItem: voice_menu_item];
 
-    // Separator
+    // ── AI Watcher ▸ submenu ──────────────────────────────────────────
+    let watcher_submenu: id = NSMenu::new(nil);
+    let watcher_submenu_title = NSString::alloc(nil).init_str("AI Watcher");
+    let _: () = msg_send![watcher_submenu, setTitle: watcher_submenu_title];
+
+    let watcher_enabled_item = make_toggle_item("Enabled", sel!(toggleWatcherEnabled:), handler, &WATCHER_ENABLED);
+    WATCHER_ENABLED_ITEM = watcher_enabled_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: watcher_enabled_item];
+
+    // Claude Desktop (always on for now — v1 only supports Claude)
+    let claude_item = make_menu_item("Claude Desktop", sel!(doNothing:), handler);
+    let _: () = msg_send![claude_item, setState: 1_i64];
+    let _: () = msg_send![claude_item, setEnabled: false];
+    let _: () = msg_send![watcher_submenu, addItem: claude_item];
+
+    let sep: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![watcher_submenu, addItem: sep];
+
+    let sound_item = make_toggle_item("Sound", sel!(toggleWatcherSound:), handler, &WATCHER_SOUND);
+    WATCHER_SOUND_ITEM = sound_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: sound_item];
+
+    let desktop_item = make_toggle_item("Desktop notification", sel!(toggleWatcherDesktop:), handler, &WATCHER_DESKTOP);
+    WATCHER_DESKTOP_ITEM = desktop_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: desktop_item];
+
+    let flash_item = make_toggle_item("Menu bar flash", sel!(toggleWatcherFlash:), handler, &WATCHER_FLASH);
+    WATCHER_FLASH_ITEM = flash_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: flash_item];
+
+    let bounce_item = make_toggle_item("Dock bounce", sel!(toggleWatcherBounce:), handler, &WATCHER_BOUNCE);
+    WATCHER_BOUNCE_ITEM = bounce_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: bounce_item];
+
+    let watcher_menu_item = make_menu_item("AI Watcher", sel!(doNothing:), handler);
+    let _: () = msg_send![watcher_menu_item, setSubmenu: watcher_submenu];
+    let _: () = msg_send![menu, addItem: watcher_menu_item];
+
+    // ── Bottom items ──────────────────────────────────────────────────
     let separator: id = msg_send![class!(NSMenuItem), separatorItem];
     let _: () = msg_send![menu, addItem: separator];
 
-    // Quit
+    let help_item = make_menu_item("Help\u{2026}", sel!(showHelp:), handler);
+    let _: () = msg_send![menu, addItem: help_item];
+
+    let separator2: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![menu, addItem: separator2];
+
     let quit_title = NSString::alloc(nil).init_str("Quit Haalp");
     let quit_key = NSString::alloc(nil).init_str("q");
     let quit_item: id = msg_send![class!(NSMenuItem), alloc];
@@ -1693,6 +2095,23 @@ fn main() {
         HIGHLIGHT_MODE.store(false, Ordering::SeqCst);
     }
 
+    // Load AI Watcher preferences (on by default; "0" disables)
+    if read_config_file("watcher").map_or(false, |v| v == "0") {
+        WATCHER_ENABLED.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_sound").map_or(false, |v| v == "0") {
+        WATCHER_SOUND.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_desktop").map_or(false, |v| v == "0") {
+        WATCHER_DESKTOP.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_flash").map_or(false, |v| v == "0") {
+        WATCHER_FLASH.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_bounce").map_or(false, |v| v == "0") {
+        WATCHER_BOUNCE.store(false, Ordering::SeqCst);
+    }
+
     // Load language preference (0=English, 1=Spanish, 2=Bilingual)
     if let Some(val) = read_config_file("language") {
         if let Ok(mode) = val.parse::<u8>() {
@@ -1757,6 +2176,9 @@ fn main() {
         create_status_item();
         create_onboarding_window();
     }
+
+    // Start AI Watcher background thread
+    start_watcher_thread();
 
     run_event_tap(state);
 }
@@ -2115,5 +2537,345 @@ mod tests {
             mark_onboarded(); // second call should not panic
             assert!(!is_first_launch());
         });
+    }
+
+    // ========================================================================
+    // WatcherIdleDetector
+    // ========================================================================
+
+    #[test]
+    fn watcher_idle_detector_starts_idle() {
+        let detector = WatcherIdleDetector::new();
+        assert_eq!(detector.state, WatcherState::Idle);
+    }
+
+    #[test]
+    fn watcher_idle_detector_transitions_to_active_on_event() {
+        let mut detector = WatcherIdleDetector::new();
+        let was_first = detector.on_event();
+        assert!(was_first);
+        assert_eq!(detector.state, WatcherState::Active);
+    }
+
+    #[test]
+    fn watcher_idle_detector_second_event_not_first() {
+        let mut detector = WatcherIdleDetector::new();
+        detector.on_event();
+        let was_first = detector.on_event();
+        assert!(!was_first);
+        assert_eq!(detector.state, WatcherState::Active);
+    }
+
+    #[test]
+    fn watcher_idle_detector_no_fire_when_idle() {
+        let mut detector = WatcherIdleDetector::new();
+        assert!(!detector.check_idle());
+    }
+
+    #[test]
+    fn watcher_idle_detector_no_fire_before_timeout() {
+        let mut detector = WatcherIdleDetector::new();
+        detector.on_event();
+        // Immediately checking should not fire (hasn't been idle long enough)
+        assert!(!detector.check_idle());
+    }
+
+    #[test]
+    fn watcher_idle_detector_reset_returns_to_idle() {
+        let mut detector = WatcherIdleDetector::new();
+        detector.on_event();
+        assert_eq!(detector.state, WatcherState::Active);
+        detector.reset();
+        assert_eq!(detector.state, WatcherState::Idle);
+    }
+
+    // ========================================================================
+    // Watcher config
+    // ========================================================================
+
+    #[test]
+    fn watcher_config_write_and_read() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            write_watcher_config("watcher", true);
+            assert_eq!(read_config_file("watcher"), Some("1".to_string()));
+            write_watcher_config("watcher", false);
+            assert_eq!(read_config_file("watcher"), Some("0".to_string()));
+        });
+    }
+
+    #[test]
+    fn watcher_config_defaults_on() {
+        // WATCHER_ENABLED defaults to true
+        // If no config file, watcher should stay enabled
+        with_temp_home(|_| {
+            // No config file exists — read_config returns None
+            assert_eq!(read_config_file("watcher"), None);
+            // Default logic: only disable if "0" → stays true
+            let should_disable = read_config_file("watcher").map_or(false, |v| v == "0");
+            assert!(!should_disable);
+        });
+    }
+
+    // ========================================================================
+    // Sound path resolution
+    // ========================================================================
+
+    #[test]
+    fn get_sound_path_returns_none_for_nonexistent() {
+        // A sound name that doesn't exist anywhere should return None
+        assert!(get_sound_path("nonexistent_sound_xyz_12345").is_none());
+    }
+
+    #[test]
+    fn get_sound_path_finds_system_sound() {
+        // macOS should have at least some system sounds
+        // Ping.aiff is a standard macOS system sound
+        if std::path::Path::new("/System/Library/Sounds/Ping.aiff").exists() {
+            let path = get_sound_path("Ping");
+            assert!(path.is_some());
+            assert!(path.unwrap().to_str().unwrap().contains("Ping"));
+        }
+    }
+
+    // ========================================================================
+    // load_corrections
+    // ========================================================================
+
+    #[test]
+    fn load_corrections_returns_empty_when_no_file() {
+        with_temp_home(|_| {
+            let result = load_corrections();
+            assert!(result.is_empty());
+        });
+    }
+
+    #[test]
+    fn load_corrections_reads_from_config() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("corrections"), "foo=bar\nbaz=qux\n").unwrap();
+            let result = load_corrections();
+            assert_eq!(result, vec![
+                ("foo".to_string(), "bar".to_string()),
+                ("baz".to_string(), "qux".to_string()),
+            ]);
+        });
+    }
+
+    // ========================================================================
+    // ensure_corrections_file
+    // ========================================================================
+
+    #[test]
+    fn ensure_corrections_file_creates_default() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            let path = dir.join("corrections");
+            assert!(!path.exists());
+            ensure_corrections_file();
+            assert!(path.exists());
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert!(content.contains("# Post-processing corrections"));
+        });
+    }
+
+    #[test]
+    fn ensure_corrections_file_does_not_overwrite() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("corrections");
+            std::fs::write(&path, "custom=content\n").unwrap();
+            ensure_corrections_file();
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(content, "custom=content\n");
+        });
+    }
+
+    // ========================================================================
+    // log_error
+    // ========================================================================
+
+    #[test]
+    fn log_error_creates_log_file() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            log_error("test error message");
+            let log_path = dir.join("error.log");
+            assert!(log_path.exists());
+            let content = std::fs::read_to_string(&log_path).unwrap();
+            assert!(content.contains("test error message"));
+        });
+    }
+
+    #[test]
+    fn log_error_appends_to_existing() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            log_error("first error");
+            log_error("second error");
+            let log_path = dir.join("error.log");
+            let content = std::fs::read_to_string(&log_path).unwrap();
+            assert!(content.contains("first error"));
+            assert!(content.contains("second error"));
+            // Should have two lines (timestamps + messages)
+            assert_eq!(content.lines().count(), 2);
+        });
+    }
+
+    // ========================================================================
+    // is_first_launch (edge cases)
+    // ========================================================================
+
+    #[test]
+    fn is_first_launch_false_when_no_home() {
+        let orig = std::env::var_os("HOME");
+        std::env::remove_var("HOME");
+        // With no HOME, is_first_launch should return false (can't check)
+        assert!(!is_first_launch());
+        // Restore
+        if let Some(v) = orig {
+            std::env::set_var("HOME", v);
+        }
+    }
+
+    // ========================================================================
+    // WatcherIdleDetector — timeout path
+    // ========================================================================
+
+    #[test]
+    fn watcher_idle_detector_fires_after_timeout() {
+        let mut detector = WatcherIdleDetector::new();
+        detector.on_event();
+        // Fake the timing: set last_event and active_start far in the past
+        detector.last_event = std::time::Instant::now() - Duration::from_millis(WATCHER_IDLE_TIMEOUT_MS + 100);
+        detector.active_start = std::time::Instant::now() - Duration::from_millis(WATCHER_MIN_ACTIVITY_MS + 100);
+        assert!(detector.check_idle());
+        // Should have returned to idle
+        assert_eq!(detector.state, WatcherState::Idle);
+    }
+
+    #[test]
+    fn watcher_idle_detector_no_fire_if_activity_too_short() {
+        let mut detector = WatcherIdleDetector::new();
+        detector.on_event();
+        // Idle timeout elapsed but activity was too short
+        detector.last_event = std::time::Instant::now() - Duration::from_millis(WATCHER_IDLE_TIMEOUT_MS + 100);
+        // active_start is very recent — less than MIN_ACTIVITY
+        detector.active_start = std::time::Instant::now();
+        let fired = detector.check_idle();
+        assert!(!fired);
+        // Should still return to idle
+        assert_eq!(detector.state, WatcherState::Idle);
+    }
+
+    // ========================================================================
+    // play_sound (doesn't actually play — just tests path logic)
+    // ========================================================================
+
+    #[test]
+    fn play_sound_does_not_panic_with_nonexistent() {
+        // Should silently do nothing when sound doesn't exist
+        play_sound("nonexistent_xyz_12345", 0.5);
+    }
+
+    // ========================================================================
+    // write_watcher_config edge cases
+    // ========================================================================
+
+    #[test]
+    fn write_watcher_config_creates_directory() {
+        with_temp_home(|home| {
+            // Don't pre-create the directory
+            let dir = home.join(".config").join("haalp");
+            assert!(!dir.exists());
+            write_watcher_config("watcher_test", true);
+            assert!(dir.join("watcher_test").exists());
+        });
+    }
+
+    // ========================================================================
+    // open_system_settings (just verify it doesn't panic)
+    // ========================================================================
+
+    #[test]
+    fn open_system_settings_does_not_panic() {
+        // This spawns an `open` command which may or may not succeed in test env
+        // The important thing is it doesn't panic
+        open_system_settings("ListenEvent");
+    }
+
+    // ========================================================================
+    // Keyboard layout
+    // ========================================================================
+
+    #[test]
+    fn build_char_to_keycode_map_returns_map() {
+        let map = build_char_to_keycode_map();
+        // On any macOS system, the map should contain common letters
+        assert!(map.contains_key(&'a'));
+        assert!(map.contains_key(&'v'));
+    }
+
+    #[test]
+    fn get_paste_keycode_returns_valid() {
+        let code = get_paste_keycode();
+        // Should return a valid keycode (0-127)
+        assert!(code < 128);
+    }
+
+    // ========================================================================
+    // get_model_path
+    // ========================================================================
+
+    #[test]
+    fn get_model_path_none_when_missing() {
+        with_temp_home(|_| {
+            assert!(get_model_path().is_none());
+        });
+    }
+
+    #[test]
+    fn get_model_path_some_when_exists() {
+        with_temp_home(|home| {
+            let model_dir = home.join(".config/haalp/models");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("ggml-large-v3-turbo.bin"), "fake").unwrap();
+            let path = get_model_path();
+            assert!(path.is_some());
+            assert!(path.unwrap().ends_with("ggml-large-v3-turbo.bin"));
+        });
+    }
+
+    // ========================================================================
+    // Watcher system API functions (exercise without asserting specific results
+    // since they depend on what's running)
+    // ========================================================================
+
+    #[test]
+    fn get_frontmost_bundle_id_returns_something() {
+        // Should return Some on a running macOS system (there's always a frontmost app)
+        let result = get_frontmost_bundle_id();
+        // In test environment this may or may not work, but should not panic
+        if let Some(bid) = result {
+            assert!(!bid.is_empty());
+        }
+    }
+
+    #[test]
+    fn is_claude_running_returns_bool() {
+        // Just exercise the function — it should not panic
+        let _ = is_claude_running();
+    }
+
+    #[test]
+    fn get_claude_title_osascript_does_not_panic() {
+        // Exercise the function — returns None if Claude isn't running
+        let _ = get_claude_title_osascript();
     }
 }

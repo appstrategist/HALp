@@ -373,21 +373,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
-name = "dileque"
-version = "0.5.0"
-dependencies = [
- "arboard",
- "block",
- "chrono",
- "cocoa",
- "core-foundation",
- "core-graphics",
- "cpal",
- "objc",
- "whisper-rs",
-]
-
-[[package]]
 name = "dispatch2"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -530,6 +515,21 @@ name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
+
+[[package]]
+name = "haalp"
+version = "0.5.0"
+dependencies = [
+ "arboard",
+ "block",
+ "chrono",
+ "cocoa",
+ "core-foundation",
+ "core-graphics",
+ "cpal",
+ "objc",
+ "whisper-rs",
+]
 
 [[package]]
 name = "half"
