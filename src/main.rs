@@ -846,8 +846,10 @@ unsafe fn create_overlay_window() {
     let _: () = msg_send![window, setOpaque: false];
     let clear_color: id = msg_send![class!(NSColor), clearColor];
     let _: () = msg_send![window, setBackgroundColor: clear_color];
-    // Level above screen saver (visible in full-screen)
-    let _: () = msg_send![window, setLevel: 2001_i64];
+    // Level above Spotlight and screen saver (visible everywhere)
+    // kCGAssistiveTechHighWindowLevel = 1500, but Spotlight is higher.
+    // Use CGShieldingWindowLevel (2147483630) - 1 to be above everything.
+    let _: () = msg_send![window, setLevel: 2147483629_i64];
     let _: () = msg_send![window, setIgnoresMouseEvents: true];
     // Appear on all spaces including full-screen
     // NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -1249,8 +1251,8 @@ extern "C" fn open_microphone(_this: &Object, _cmd: Sel, _sender: id) {
 }
 
 extern "C" fn open_accessibility(_this: &Object, _cmd: Sel, _sender: id) {
-    // AXIsProcessTrustedWithOptions with prompt=YES shows a native dialog and
-    // opens System Settings > Accessibility focused on this app.
+    // Try AXIsProcessTrustedWithOptions first (shows native prompt).
+    // Fall back to opening System Settings directly if it doesn't work.
     unsafe {
         #[link(name = "ApplicationServices", kind = "framework")]
         extern "C" {
@@ -1261,7 +1263,11 @@ extern "C" fn open_accessibility(_this: &Object, _cmd: Sel, _sender: id) {
         let dict: id = msg_send![class!(NSDictionary),
             dictionaryWithObject: value
             forKey: key];
-        AXIsProcessTrustedWithOptions(dict);
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        if !trusted {
+            // Directly open System Settings > Accessibility as fallback
+            open_system_settings("Accessibility");
+        }
     }
 }
 
@@ -1316,8 +1322,8 @@ unsafe fn create_onboarding_window() {
     let window: id = msg_send![window, initWithContentRect:frame styleMask:style_mask backing:2_u64 defer:0_i8];
     let _: () = msg_send![window, setTitle: NSString::alloc(nil).init_str("Haalp")];
     let _: () = msg_send![window, center];
-    // Floating so it stays above System Settings
-    let _: () = msg_send![window, setLevel: 3_i64]; // NSFloatingWindowLevel
+    // Normal level so permission dialogs can appear above it
+    let _: () = msg_send![window, setLevel: 0_i64]; // NSNormalWindowLevel
     let _: () = msg_send![window, retain];
 
     let content: id = msg_send![window, contentView];
