@@ -16,11 +16,11 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 - Custom keywords and post-transcription corrections
 
 **AI Watcher**
-- Detects when Claude Desktop finishes responding
-- Notifies you via sound, desktop notification, menu bar flash, and dock bounce
-- Only activates when you switch away from Claude — no notification if you're already looking
-- Privacy-first: monitors window title and UI change frequency, never reads content
-- 30-second cooldown between notifications to avoid spam
+- Detects when **Claude Desktop or ChatGPT** finishes responding — even in the background
+- Fires whether or not the app is focused (sound, desktop notification, menu bar flash, dock bounce)
+- An **ensemble of detectors** for reliability: macOS notifications, network activity, the Send/Stop button, window title, and (for web) a browser extension
+- Privacy-first: every detector is content-blind — it reads metadata (notification timestamps, byte counts, button labels), never your conversation
+- 30-second per-app cooldown between notifications to avoid spam
 
 ## How it works
 
@@ -36,10 +36,15 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 
 ### AI Watcher
 
-1. You send a prompt to Claude Desktop and switch to another app
-2. Haalp monitors Claude's window title for the bell icon (🔔) and tracks UI change frequency
-3. When the title changes or UI activity stops for 2+ seconds after activity, Haalp fires notifications
-4. If you switch back to Claude before it finishes, notifications are suppressed
+Haalp watches Claude Desktop and ChatGPT with several complementary, content-blind detectors and fires a notification (regardless of focus) when any of them sees a response finish — debounced per app by a 30-second cooldown:
+
+- **Notifications** (primary) — when an app delivers a "response ready" notification to macOS, Haalp sees it. Catches background conversations; requires Full Disk Access. Covers Claude and ChatGPT.
+- **Network activity** — the response *is* the stream, so Haalp watches per-process byte rate go busy → idle. No extra permission.
+- **Send/Stop button** — while the app is focused, Haalp reads the composer's Stop→Send flip via the Accessibility API.
+- **Window title** — the original 🔔-bell / idle heuristic, kept as a fallback.
+- **Browser** — an optional extension reports completions for web ChatGPT/Claude (see [`browser-extension/`](browser-extension/)).
+
+Each detector can be toggled individually in the menu.
 
 ## Requirements
 
@@ -115,11 +120,20 @@ Click the 🟠 icon in the menu bar:
 ├── AI Watcher ▸
 │   ├── ✓ Enabled
 │   ├── ✓ Claude Desktop
+│   ├── ✓ ChatGPT
 │   ├── ─────────
 │   ├── ✓ Sound
 │   ├── ✓ Desktop notification
 │   ├── ✓ Menu bar flash
-│   └── ✓ Dock bounce
+│   ├── ✓ Dock bounce
+│   ├── ─────────
+│   ├── ✓ Detect via notifications
+│   ├── ✓ Detect via network activity
+│   ├── ✓ Detect via Send/Stop button
+│   ├── ✓ Detect via browser
+│   ├── ✓ Detect via window title
+│   ├── ─────────
+│   └── Grant Full Disk Access…
 ├── ─────────
 ├── Help…
 ├── ─────────
@@ -136,11 +150,10 @@ Click the 🟠 icon in the menu bar:
 ### AI Watcher options
 
 - **Enabled** — turn the watcher on/off (on by default)
-- **Claude Desktop** — currently the only supported app (v1)
-- **Sound** — play a notification tone when Claude finishes
-- **Desktop notification** — show a native macOS notification
-- **Menu bar flash** — briefly change the icon from 🟠 to 🟢
-- **Dock bounce** — bounce the dock icon to pull attention
+- **Claude Desktop** / **ChatGPT** — which apps to watch (both on by default)
+- **Sound / Desktop notification / Menu bar flash / Dock bounce** — notification channels
+- **Detect via …** — toggle each detector independently (notifications, network activity, Send/Stop button, browser, window title)
+- **Grant Full Disk Access…** — opens System Settings so the notification detector can read delivered notifications (see [Detection & permissions](#detection--permissions))
 
 ## Custom keywords
 
@@ -173,6 +186,27 @@ EOF
 
 Corrections are applied after each transcription and reload every recording session.
 
+## Detection & permissions
+
+The AI Watcher's detectors need different things:
+
+- **Notifications** (best signal — covers background chats and ChatGPT) reads the macOS Notification Center database, which is protected by **Full Disk Access**. Grant it via **AI Watcher ▸ Grant Full Disk Access…** (or System Settings ▸ Privacy & Security ▸ Full Disk Access), then relaunch. Without it this detector stays idle and the others still work.
+- **Send/Stop button** uses the existing **Accessibility** permission.
+- **Network activity** and **window title** need no extra permission.
+- **Browser** (web ChatGPT/Claude) needs the optional extension in [`browser-extension/`](browser-extension/) — load it unpacked in Chrome and register its native host (see that folder's README). Requires `python3`.
+
+Haalp reads only metadata from each source (notification timestamps and app ids, per-process byte counts, AX button labels) — never your conversations.
+
+### Advanced: Electron remote debugging (optional, not built in)
+
+For the most precise Claude Desktop signal you can launch it with Chrome DevTools enabled and watch its DOM:
+
+```bash
+open -a "Claude" --args --remote-debugging-port=9222
+```
+
+This exposes a local CDP endpoint a custom script could observe for the streaming state. It isn't wired into Haalp by default (it needs a WebSocket client dependency and relaunching Claude with the flag), but the hook is there if you want to build on it.
+
 ## Configuration files
 
 All config lives in `~/.config/haalp/`:
@@ -191,7 +225,10 @@ All config lives in `~/.config/haalp/`:
 | `watcher_desktop` | Contains "0" to disable desktop notification |
 | `watcher_flash` | Contains "0" to disable menu bar flash |
 | `watcher_bounce` | Contains "0" to disable dock bounce |
-| `error.log` | Error log (created on errors) |
+| `watcher_app_claude` / `watcher_app_chatgpt` | Contains "0" to stop watching that app |
+| `watcher_src_notifdb` / `watcher_src_network` / `watcher_src_ax` / `watcher_src_browser` / `watcher_src_title` | Contains "0" to disable that detector |
+| `.browser_done` | Trigger file written by the browser bridge (internal) |
+| `error.log` | Error log + AI Watcher activity |
 
 ## How it differs from FnKey
 
@@ -204,7 +241,7 @@ All config lives in `~/.config/haalp/`:
 | **GPU acceleration** | N/A | Metal (Apple Silicon) |
 | **Internet required** | Yes | No |
 | **Visual feedback** | Menu bar icon only | Orange text field highlight + menu bar icon |
-| **AI notifications** | No | Detects when Claude Desktop finishes |
+| **AI notifications** | No | Multi-detector watcher for Claude & ChatGPT |
 | **Setup** | Manual | Guided onboarding wizard |
 
 ## Privacy
@@ -213,15 +250,15 @@ Haalp is completely offline and local. Nothing leaves your machine.
 
 - **No network calls** — no analytics, no telemetry, no phone-home
 - **Microphone** — only active while you hold Fn (yellow macOS indicator confirms this)
-- **AI Watcher** — monitors window title text and UI change frequency only, never reads conversation content
-- **Zero runtime dependencies** — no supply chain risk
+- **AI Watcher** — every detector is content-blind: it reads notification timestamps, per-process byte counts, and UI button labels, never your conversation
+- **Zero runtime dependencies** — no supply chain risk (detectors shell out to built-in macOS tools: `sqlite3`, `nettop`, `osascript`)
 
 ## Known limitations
 
 - **Slight recording delay**: There's a brief moment when you start speaking before audio capture begins. This is a deliberate tradeoff — eliminating it would require the mic to be always active. The current design prioritizes privacy.
 - **Short utterances**: Very short or unclear speech (under ~1 second) may not produce output.
 - **Nonsense words**: Whisper maps audio to real language, so gibberish won't transcribe well.
-- **AI Watcher**: Currently only supports Claude Desktop. Detection relies on window title changes and UI activity — if Claude's UI behavior changes in an update, detection may need adjustment.
+- **AI Watcher**: Supports Claude Desktop and ChatGPT. Detection is heuristic and may need adjustment if the apps' notifications, UI, or web DOM change. The notification detector needs Full Disk Access; the network and Send/Stop detectors are best-effort.
 
 ## Credits
 
