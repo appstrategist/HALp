@@ -3,23 +3,44 @@ set -e
 
 APP_NAME="Haalp"
 BUNDLE_DIR="$APP_NAME.app"
-CERT_NAME="Apple Development: Jeff Brown (7L8546GS5J)"
+CERT_NAME="Haalp Self-Signed"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 # Add Rust toolchain to PATH
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
 
-# ── Import Apple Developer certificate if not already in keychain ─────────────
-if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$(basename "$(pwd)")/haalp.cer" 2>/dev/null; then
-    if [ -f "haalp.cer" ] && ! security find-identity -v -p codesigning 2>/dev/null | grep -q "Jeff Brown (7L8546GS5J)"; then
-        echo "Importing Apple Developer certificate..."
-        security import haalp.cer -k "$KEYCHAIN" -T /usr/bin/codesign -A 2>/dev/null || true
-        echo "Certificate imported."
-    fi
+# ── Ensure a STABLE self-signed code-signing identity exists ──────────────────
+# A stable signature is required so macOS keeps Input Monitoring / Accessibility
+# grants across rebuilds. With no identity, codesign falls back to an ad-hoc
+# signature whose identity changes every build — which silently resets those
+# permissions and makes the onboarding wizard reappear on every launch.
+if ! security find-identity -p codesigning 2>/dev/null | grep -q "$CERT_NAME"; then
+    echo "Creating self-signed code-signing certificate '$CERT_NAME'..."
+    TMP=$(mktemp -d)
+    cat > "$TMP/cert.conf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+CN=$CERT_NAME
+[v3]
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+basicConstraints=critical,CA:false
+EOF
+    openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
+        -days 3650 -nodes -config "$TMP/cert.conf"
+    openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+        -out "$TMP/cert.p12" -passout pass:haalp
+    security import "$TMP/cert.p12" -k "$KEYCHAIN" -P "haalp" -T /usr/bin/codesign -A
+    rm -rf "$TMP"
+    echo "Certificate created (stable; reused on future builds)."
 fi
 
 echo "Stopping any running instance..."
-pkill -x haalp 2>/dev/null; sleep 0.5 || true
+pkill -x haalp 2>/dev/null || true
+sleep 0.5
 
 echo "Building haalp..."
 cargo build --release
@@ -40,14 +61,16 @@ if [ -d "sounds" ]; then
     cp sounds/*.wav "$INSTALL_DIR/Contents/Resources/sounds/"
 fi
 
+# Clear extended attributes BEFORE signing — codesign rejects resource forks /
+# Finder info ("detritus not allowed"). This also clears quarantine.
+echo "Cleaning extended attributes..."
+xattr -cr "$INSTALL_DIR"
+
 echo "Signing app..."
 codesign --force --deep --sign "$CERT_NAME" \
     --entitlements entitlements.plist \
     --identifier "com.haalp" \
     "$INSTALL_DIR"
-
-echo "Clearing quarantine..."
-xattr -cr "$INSTALL_DIR"
 
 echo "Done!"
 echo ""

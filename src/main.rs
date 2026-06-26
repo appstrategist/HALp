@@ -158,6 +158,13 @@ static mut WATCHER_SOUND_ITEM: *mut Object = std::ptr::null_mut();
 static mut WATCHER_DESKTOP_ITEM: *mut Object = std::ptr::null_mut();
 static mut WATCHER_FLASH_ITEM: *mut Object = std::ptr::null_mut();
 static mut WATCHER_BOUNCE_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_APP_CLAUDE_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_APP_CHATGPT_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SRC_NOTIFDB_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SRC_NETWORK_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SRC_AX_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SRC_BROWSER_ITEM: *mut Object = std::ptr::null_mut();
+static mut WATCHER_SRC_TITLE_ITEM: *mut Object = std::ptr::null_mut();
 
 // Onboarding wizard
 static mut ONBOARDING_WINDOW: *mut Object = std::ptr::null_mut();
@@ -177,7 +184,7 @@ static mut PERM_STATUS_LABELS: [*mut Object; 3] = [std::ptr::null_mut(); 3];
 static mut RELAUNCH_BTN: *mut Object = std::ptr::null_mut();
 
 fn is_first_launch() -> bool {
-    if let Some(home) = env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let path = std::path::Path::new(&home)
             .join(".config")
             .join("haalp")
@@ -188,7 +195,7 @@ fn is_first_launch() -> bool {
 }
 
 fn mark_onboarded() {
-    if let Some(home) = env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let path = std::path::Path::new(&home)
             .join(".config")
             .join("haalp")
@@ -227,7 +234,7 @@ fn load_corrections() -> Vec<(String, String)> {
 }
 
 fn ensure_corrections_file() {
-    if let Some(home) = env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let path = std::path::Path::new(&home)
             .join(".config")
             .join("haalp")
@@ -245,17 +252,162 @@ fn ensure_corrections_file() {
     }
 }
 
+/// Resolve the user's home directory.
+///
+/// Prefers `$HOME`, but falls back to `NSHomeDirectory()` (which reads the
+/// user record rather than the environment). macOS does not reliably set
+/// `$HOME` when it relaunches the app after a permission change, and relying on
+/// the env var alone made every path (model, config, even error.log) resolve to
+/// nothing — surfacing as a spurious "Whisper model not found" alert on relaunch.
+fn home_dir() -> Option<std::ffi::OsString> {
+    if let Some(h) = env::var_os("HOME") {
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    unsafe {
+        #[link(name = "Foundation", kind = "framework")]
+        extern "C" {
+            fn NSHomeDirectory() -> id;
+        }
+        let _pool = NSAutoreleasePool::new(nil);
+        let ns: id = NSHomeDirectory();
+        if ns == nil {
+            return None;
+        }
+        let c_str: *const std::os::raw::c_char = msg_send![ns, UTF8String];
+        if c_str.is_null() {
+            return None;
+        }
+        let s = std::ffi::CStr::from_ptr(c_str).to_string_lossy().into_owned();
+        if s.is_empty() { None } else { Some(std::ffi::OsString::from(s)) }
+    }
+}
+
+// ============================================================================
+// Pure decision helpers (extracted from UI/side-effecting code for unit tests)
+// ============================================================================
+
+/// The `~/.config/haalp` directory.
+fn config_dir() -> Option<std::path::PathBuf> {
+    home_dir().map(|h| std::path::Path::new(&h).join(".config").join("haalp"))
+}
+
+/// Path to a file inside `~/.config/haalp`.
+fn config_path(name: &str) -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join(name))
+}
+
+/// Whisper language code for a language mode (0=English, 1=Spanish, 2=auto).
+fn whisper_language(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("es"),
+        2 => None, // auto-detect
+        _ => Some("en"),
+    }
+}
+
+/// Build Whisper's initial prompt from custom keywords (empty string if none).
+fn build_initial_prompt(keywords: &[String]) -> String {
+    if keywords.is_empty() {
+        String::new()
+    } else {
+        keywords.join(", ")
+    }
+}
+
+/// Whether a Claude window title signals a finished response (🔔 bell icon).
+fn title_indicates_done(title: &str) -> bool {
+    title.contains('\u{1F514}')
+}
+
+/// What to do with the microphone for a given AVAuthorizationStatus
+/// (0=notDetermined, 1=restricted, 2=denied, 3=authorized).
+#[derive(Debug, PartialEq, Eq)]
+enum MicGate {
+    Proceed,
+    Request,
+    Denied,
+}
+
+fn mic_gate(status: i64) -> MicGate {
+    match status {
+        0 => MicGate::Request,
+        1 | 2 => MicGate::Denied,
+        _ => MicGate::Proceed,
+    }
+}
+
+/// Next language mode when toggling bilingual (2 = bilingual, 0 = English).
+fn next_language_mode(current: u8) -> u8 {
+    if current == 2 { 0 } else { 2 }
+}
+
+/// Menu-bar icon for the current recording state.
+fn status_icon(recording: bool) -> &'static str {
+    if recording { "🔴" } else { "🟠" }
+}
+
+/// Previous onboarding step, or None if already at the first.
+fn prev_onboarding_step(step: u8) -> Option<u8> {
+    if step > 0 { Some(step - 1) } else { None }
+}
+
+/// Next onboarding step, or None if the wizard should finish.
+fn next_onboarding_step(step: u8) -> Option<u8> {
+    if step < 3 { Some(step + 1) } else { None }
+}
+
+/// Whether to auto-press Return after pasting (Shift acts as a one-shot brake).
+fn should_press_return(auto_return: bool, shift_brake: bool) -> bool {
+    auto_return && !shift_brake
+}
+
+/// Whether a modifier-flags bitfield has a given key flag set.
+fn flag_set(flags: u64, mask: u64) -> bool {
+    (flags & mask) != 0
+}
+
+/// Whether the configured push-to-talk key is down: Fn, or Option as fallback.
+fn key_pressed_from_flags(flags: u64, use_fn: bool) -> bool {
+    flag_set(flags, if use_fn { FN_KEY_FLAG } else { OPTION_KEY_FLAG })
+}
+
+/// Whether the Shift "brake" should engage (Shift held while already recording).
+fn should_engage_brake(prev_pressed: bool, shift_pressed: bool) -> bool {
+    prev_pressed && shift_pressed
+}
+
+/// Start/stop transition implied by the key state vs. the previous event.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordingTransition {
+    Start,
+    Stop,
+    None,
+}
+
+fn recording_transition(key_pressed: bool, prev_pressed: bool) -> RecordingTransition {
+    match (key_pressed, prev_pressed) {
+        (true, false) => RecordingTransition::Start,
+        (false, true) => RecordingTransition::Stop,
+        _ => RecordingTransition::None,
+    }
+}
+
 fn read_config_file(name: &str) -> Option<String> {
-    let home = env::var_os("HOME")?;
-    let path = std::path::Path::new(&home).join(".config").join("haalp").join(name);
+    let path = config_path(name)?;
     let key = std::fs::read_to_string(&path).ok()?;
     let key = key.trim();
     if key.is_empty() { None } else { Some(key.to_string()) }
 }
 
 fn log_error(msg: &str) {
-    if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("haalp").join("error.log");
+    if let Some(home) = home_dir() {
+        let dir = std::path::Path::new(&home).join(".config").join("haalp");
+        // Ensure the config dir exists so logging works even on a fresh install
+        // or before other setup has run.
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("error.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(f, "[{}] {}", now, msg);
@@ -326,7 +478,51 @@ fn show_notification(msg: &str) {
 const WATCHER_IDLE_TIMEOUT_MS: u64 = 2000;
 const WATCHER_MIN_ACTIVITY_MS: u64 = 1000;
 const WATCHER_COOLDOWN_MS: u64 = 30_000;
-const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
+/// The AI desktop apps the watcher can monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AiApp {
+    Claude,
+    ChatGpt,
+}
+
+impl AiApp {
+    const ALL: [AiApp; 2] = [AiApp::Claude, AiApp::ChatGpt];
+
+    fn bundle_id(self) -> &'static str {
+        match self {
+            AiApp::Claude => "com.anthropic.claudefordesktop",
+            AiApp::ChatGpt => "com.openai.chat",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            AiApp::Claude => "Claude",
+            AiApp::ChatGpt => "ChatGPT",
+        }
+    }
+
+    fn from_bundle_id(bid: &str) -> Option<AiApp> {
+        AiApp::ALL.into_iter().find(|a| a.bundle_id() == bid)
+    }
+
+    /// Whether the user has enabled watching this app.
+    fn enabled(self) -> bool {
+        match self {
+            AiApp::Claude => WATCHER_APP_CLAUDE.load(Ordering::SeqCst),
+            AiApp::ChatGpt => WATCHER_APP_CHATGPT.load(Ordering::SeqCst),
+        }
+    }
+}
+
+// Per-app and per-detector-source watcher toggles (all default on).
+static WATCHER_APP_CLAUDE: AtomicBool = AtomicBool::new(true);
+static WATCHER_APP_CHATGPT: AtomicBool = AtomicBool::new(true);
+static WATCHER_SRC_NOTIFDB: AtomicBool = AtomicBool::new(true);
+static WATCHER_SRC_NETWORK: AtomicBool = AtomicBool::new(false); // heuristic/noisy — opt-in
+static WATCHER_SRC_AX: AtomicBool = AtomicBool::new(true);
+static WATCHER_SRC_BROWSER: AtomicBool = AtomicBool::new(true);
+static WATCHER_SRC_TITLE: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WatcherState {
@@ -381,13 +577,13 @@ impl WatcherIdleDetector {
     }
 }
 
-/// Fire all enabled notification channels for AI completion.
-fn notify_ai_complete() {
+/// Fire all enabled notification channels for an AI completion.
+fn notify_ai_complete(app: AiApp) {
     if WATCHER_SOUND.load(Ordering::SeqCst) {
         play_sound("tone", 0.8);
     }
     if WATCHER_DESKTOP.load(Ordering::SeqCst) {
-        show_notification("Claude is done");
+        show_notification(&format!("{} is done", app.label()));
     }
     if WATCHER_FLASH.load(Ordering::SeqCst) {
         // Flash menu bar icon: 🟢 for 5 seconds, then back to 🟠
@@ -417,38 +613,37 @@ fn notify_ai_complete() {
     }
 }
 
-/// Get the bundle identifier of the frontmost application.
-fn get_frontmost_bundle_id() -> Option<String> {
-    unsafe {
-        let _pool = NSAutoreleasePool::new(nil);
-        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-        let front_app: id = msg_send![workspace, frontmostApplication];
-        if front_app == nil {
-            return None;
-        }
-        let bundle_id: id = msg_send![front_app, bundleIdentifier];
-        if bundle_id == nil {
-            return None;
-        }
-        let c_str: *const std::os::raw::c_char = msg_send![bundle_id, UTF8String];
-        if c_str.is_null() {
-            return None;
-        }
-        Some(std::ffi::CStr::from_ptr(c_str).to_string_lossy().into_owned())
-    }
+/// Path to the macOS Notification Center SQLite store.
+fn notif_db_path() -> Option<std::path::PathBuf> {
+    home_dir().map(|h| {
+        std::path::Path::new(&h)
+            .join("Library/Group Containers/group.com.apple.usernoted/db2/db")
+    })
 }
 
-/// Check if Claude Desktop is running (even if not frontmost).
-fn is_claude_running() -> bool {
+/// Whether Haalp can read the Notification Center DB — i.e. Full Disk Access is
+/// granted (required for the notification detector).
+fn has_full_disk_access() -> bool {
+    use std::io::Read;
+    notif_db_path()
+        .and_then(|p| std::fs::File::open(p).ok())
+        .map(|mut f| f.read(&mut [0u8; 1]).is_ok())
+        .unwrap_or(false)
+}
+
+/// PID of a running AI app (None if not running). Generalizes the old
+/// `is_claude_running` to any watched app and also yields the pid (for the
+/// network detector).
+fn ai_app_pid(app: AiApp) -> Option<i32> {
     unsafe {
         let _pool = NSAutoreleasePool::new(nil);
         let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
         let apps: id = msg_send![workspace, runningApplications];
         let count: usize = msg_send![apps, count];
-        let target = CLAUDE_BUNDLE_ID;
+        let target = app.bundle_id();
         for i in 0..count {
-            let app: id = msg_send![apps, objectAtIndex: i];
-            let bundle_id: id = msg_send![app, bundleIdentifier];
+            let a: id = msg_send![apps, objectAtIndex: i];
+            let bundle_id: id = msg_send![a, bundleIdentifier];
             if bundle_id == nil {
                 continue;
             }
@@ -458,19 +653,23 @@ fn is_claude_running() -> bool {
             }
             let bid = std::ffi::CStr::from_ptr(c_str).to_string_lossy();
             if bid == target {
-                return true;
+                let pid: i32 = msg_send![a, processIdentifier];
+                return Some(pid);
             }
         }
-        false
+        None
     }
 }
 
-/// Get Claude Desktop's window title via osascript (reliable, no extra permissions).
-fn get_claude_title_osascript() -> Option<String> {
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(r#"tell application "System Events"
-    set appList to every process whose bundle identifier is "com.anthropic.claudefordesktop"
+fn is_ai_app_running(app: AiApp) -> bool {
+    ai_app_pid(app).is_some()
+}
+
+/// Front-window title of an AI app via osascript (no extra permissions).
+fn get_ai_title(app: AiApp) -> Option<String> {
+    let script = format!(
+        r#"tell application "System Events"
+    set appList to every process whose bundle identifier is "{}"
     if (count of appList) > 0 then
         tell (first item of appList)
             if (count of windows) > 0 then
@@ -479,89 +678,666 @@ fn get_claude_title_osascript() -> Option<String> {
         end tell
     end if
     return ""
-end tell"#)
+end tell"#,
+        app.bundle_id()
+    );
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
         .output()
         .ok()?;
     let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if title.is_empty() { None } else { Some(title) }
 }
 
-/// Start the AI Watcher background thread.
+// ── Completion-detector ensemble ────────────────────────────────────────────
+
+/// A detected "AI finished responding" signal from one detector.
+struct DoneSignal {
+    app: AiApp,
+    source: &'static str,
+}
+
+/// A source of AI-completion signals, polled once per second by the watcher.
+trait CompletionDetector {
+    /// Whether this detector's source toggle is on.
+    fn source_enabled(&self) -> bool;
+    /// Clear baseline state so the next poll re-primes (called while disabled).
+    fn reset(&mut self);
+    /// Completions observed since the last poll.
+    fn poll(&mut self) -> Vec<DoneSignal>;
+}
+
+const AI_BUNDLE_SQL_LIST: &str = "('com.anthropic.claudefordesktop','com.openai.chat')";
+
+/// Parse `identifier|integer` lines into (AiApp, value) pairs, dropping
+/// malformed lines and unknown bundle ids. Shared by the record/badge queries.
+fn parse_id_int_rows(output: &str) -> Vec<(AiApp, i64)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, '|');
+            let id = parts.next()?.trim();
+            let val = parts.next()?.trim().parse::<i64>().ok()?;
+            AiApp::from_bundle_id(id).map(|app| (app, val))
+        })
+        .collect()
+}
+
+/// A dock-badge change signals a (background) completion when it rises to a
+/// non-zero value.
+fn badge_is_completion(prev: i64, current: i64) -> bool {
+    current > prev && current > 0
+}
+
+/// Consecutive sampling ticks an app must stream before a drop to idle counts
+/// as a completed response — long enough to rule out brief background bursts.
+const NET_MIN_STREAM_TICKS: u32 = 3;
+
+/// A completion is a transition to idle after a *sustained* stream (avoids
+/// false positives from background telemetry/sync blips).
+fn network_completion(streak: u32, now_streaming: bool) -> bool {
+    !now_streaming && streak >= NET_MIN_STREAM_TICKS
+}
+
+/// Whether a per-app notification cooldown is still active at `now`.
+fn in_cooldown(until: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    matches!(until, Some(t) if now < t)
+}
+
+/// Primary detector: observe new rows the AI apps write to the macOS
+/// Notification Center store (a delivered notification = a finished response),
+/// plus dock-badge increments. Reads only metadata (app id, rec id, badge) —
+/// never the notification body. Needs Full Disk Access; degrades to no-op.
+struct NotificationDbDetector {
+    last_rec_id: Option<i64>,
+    badges: std::collections::HashMap<AiApp, i64>,
+    fda_logged: bool,
+}
+
+impl NotificationDbDetector {
+    fn new() -> Self {
+        Self {
+            last_rec_id: None,
+            badges: std::collections::HashMap::new(),
+            fda_logged: false,
+        }
+    }
+
+    fn query(&self, sql: &str) -> Option<String> {
+        let db = notif_db_path()?;
+        let out = std::process::Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(&db)
+            .arg(sql)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+impl CompletionDetector for NotificationDbDetector {
+    fn source_enabled(&self) -> bool {
+        WATCHER_SRC_NOTIFDB.load(Ordering::SeqCst)
+    }
+
+    fn reset(&mut self) {
+        self.last_rec_id = None;
+        self.badges.clear();
+    }
+
+    fn poll(&mut self) -> Vec<DoneSignal> {
+        let mut signals = Vec::new();
+
+        // New delivered notifications (records).
+        match self.last_rec_id {
+            None => {
+                // Prime: remember the current max rec id, emit nothing.
+                match self.query(&format!(
+                    "SELECT COALESCE(MAX(r.rec_id),0) FROM record r JOIN app a ON r.app_id=a.app_id WHERE a.identifier IN {};",
+                    AI_BUNDLE_SQL_LIST
+                )) {
+                    Some(o) => self.last_rec_id = Some(o.trim().parse().unwrap_or(0)),
+                    None => {
+                        if !self.fda_logged {
+                            log_error("AI Watcher: notification DB unreadable (grant Full Disk Access) — notif-db detector idle");
+                            self.fda_logged = true;
+                        }
+                        return signals;
+                    }
+                }
+            }
+            Some(last) => {
+                if let Some(o) = self.query(&format!(
+                    "SELECT a.identifier, r.rec_id FROM record r JOIN app a ON r.app_id=a.app_id WHERE a.identifier IN {} AND r.rec_id > {} ORDER BY r.rec_id;",
+                    AI_BUNDLE_SQL_LIST, last
+                )) {
+                    for (app, rec) in parse_id_int_rows(&o) {
+                        signals.push(DoneSignal { app, source: "notif" });
+                        self.last_rec_id = Some(self.last_rec_id.unwrap_or(last).max(rec));
+                    }
+                }
+            }
+        }
+
+        // Dock-badge increments (0 -> N): a background-completion signal.
+        if let Some(o) = self.query(&format!(
+            "SELECT identifier, COALESCE(badge,0) FROM app WHERE identifier IN {};",
+            AI_BUNDLE_SQL_LIST
+        )) {
+            for (app, badge) in parse_id_int_rows(&o) {
+                if let Some(prev) = self.badges.insert(app, badge) {
+                    if badge_is_completion(prev, badge) {
+                        signals.push(DoneSignal { app, source: "badge" });
+                    }
+                }
+            }
+        }
+
+        signals
+    }
+}
+
+struct TitleBellState {
+    last_title: Option<String>,
+    idle: WatcherIdleDetector,
+}
+
+/// Fallback detector: the original window-title + 🔔 bell + idle heuristic,
+/// generalized to every watched app.
+struct TitleBellDetector {
+    apps: std::collections::HashMap<AiApp, TitleBellState>,
+}
+
+impl TitleBellDetector {
+    fn new() -> Self {
+        Self { apps: std::collections::HashMap::new() }
+    }
+}
+
+impl CompletionDetector for TitleBellDetector {
+    fn source_enabled(&self) -> bool {
+        WATCHER_SRC_TITLE.load(Ordering::SeqCst)
+    }
+
+    fn reset(&mut self) {
+        self.apps.clear();
+    }
+
+    fn poll(&mut self) -> Vec<DoneSignal> {
+        let mut signals = Vec::new();
+        for app in AiApp::ALL {
+            if !is_ai_app_running(app) {
+                self.apps.remove(&app);
+                continue;
+            }
+            let st = self.apps.entry(app).or_insert_with(|| TitleBellState {
+                last_title: None,
+                idle: WatcherIdleDetector::new(),
+            });
+
+            let current = get_ai_title(app);
+            if current != st.last_title {
+                if st.last_title.is_none() {
+                    // Prime without firing for a pre-existing completion.
+                    st.last_title = current;
+                    continue;
+                }
+                st.idle.on_event();
+                if let Some(ref t) = current {
+                    if title_indicates_done(t) {
+                        signals.push(DoneSignal { app, source: "title-bell" });
+                        st.idle.reset();
+                        st.last_title = current;
+                        continue;
+                    }
+                }
+                st.last_title = current;
+            }
+            // The "title went idle" heuristic was too noisy (false completions
+            // from ordinary title churn); only the explicit 🔔 bell fires now.
+            let _ = st.idle.check_idle();
+        }
+        signals
+    }
+}
+
+/// Bytes/sec above which an app is considered actively streaming a response.
+const NET_STREAM_THRESHOLD: u64 = 8192;
+
+/// Parse `nettop -J bytes_in` output into per-sample lists of (process_name,
+/// bytes_in), split on the repeated header line. With `-L 2 -s 1` the two
+/// samples are one second apart, so the per-app delta is a one-second rate.
+fn parse_nettop_samples(output: &str) -> Vec<Vec<(String, u64)>> {
+    let mut samples: Vec<Vec<(String, u64)>> = Vec::new();
+    let mut current: Option<Vec<(String, u64)>> = None;
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(',') {
+            // Header line (`,bytes_in,`) — start a new sample block.
+            if let Some(s) = current.take() {
+                samples.push(s);
+            }
+            current = Some(Vec::new());
+            continue;
+        }
+        let mut fields = line.split(',');
+        let name_pid = fields.next().unwrap_or("");
+        let bytes = fields.next().unwrap_or("").trim();
+        if let Ok(b) = bytes.parse::<u64>() {
+            // Strip the ".pid" suffix to recover the process name.
+            let name = match name_pid.rfind('.') {
+                Some(dot) if name_pid[dot + 1..].chars().all(|c| c.is_ascii_digit()) => {
+                    &name_pid[..dot]
+                }
+                _ => name_pid,
+            };
+            if let Some(ref mut s) = current {
+                s.push((name.to_string(), b));
+            }
+        }
+    }
+    if let Some(s) = current.take() {
+        samples.push(s);
+    }
+    samples
+}
+
+/// Total bytes for all of an app's processes (case-sensitive name prefix, so
+/// the lowercase `claude` CLI is not counted as Claude Desktop).
+fn app_bytes(sample: &[(String, u64)], app: AiApp) -> u64 {
+    sample
+        .iter()
+        .filter(|(name, _)| name.starts_with(app.label()))
+        .map(|(_, b)| *b)
+        .sum()
+}
+
+/// Detector: an app streaming bytes from its API and then going idle marks the
+/// end of a response. Content-blind (byte counts only); needs no permission.
+struct NetworkIdleDetector {
+    streak: std::collections::HashMap<AiApp, u32>,
+}
+
+impl NetworkIdleDetector {
+    fn new() -> Self {
+        Self { streak: std::collections::HashMap::new() }
+    }
+}
+
+impl CompletionDetector for NetworkIdleDetector {
+    fn source_enabled(&self) -> bool {
+        WATCHER_SRC_NETWORK.load(Ordering::SeqCst)
+    }
+
+    fn reset(&mut self) {
+        self.streak.clear();
+    }
+
+    fn poll(&mut self) -> Vec<DoneSignal> {
+        let mut signals = Vec::new();
+        if !AiApp::ALL.into_iter().any(is_ai_app_running) {
+            return signals;
+        }
+        // Two samples one second apart → the delta is a one-second byte rate.
+        let out = match std::process::Command::new("nettop")
+            .args(["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in"])
+            .output()
+        {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            _ => return signals,
+        };
+        let samples = parse_nettop_samples(&out);
+        if samples.len() < 2 {
+            return signals;
+        }
+        let (first, last) = (&samples[0], &samples[samples.len() - 1]);
+        for app in AiApp::ALL {
+            if !is_ai_app_running(app) {
+                self.streak.remove(&app);
+                continue;
+            }
+            let rate = app_bytes(last, app).saturating_sub(app_bytes(first, app));
+            let now_streaming = rate >= NET_STREAM_THRESHOLD;
+            let streak = self.streak.entry(app).or_insert(0);
+            if network_completion(*streak, now_streaming) {
+                signals.push(DoneSignal { app, source: "network-idle" });
+            }
+            *streak = next_streak(*streak, now_streaming);
+        }
+        signals
+    }
+}
+
+// ── Accessibility (Send/Stop button) detector ───────────────────────────────
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+    static kCFBooleanTrue: *const c_void;
+}
+
+/// The frontmost app mapped to an AiApp (None if it isn't one).
+fn frontmost_ai_app() -> Option<AiApp> {
+    unsafe {
+        let _pool = NSAutoreleasePool::new(nil);
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let front: id = msg_send![workspace, frontmostApplication];
+        if front == nil {
+            return None;
+        }
+        let bundle_id: id = msg_send![front, bundleIdentifier];
+        if bundle_id == nil {
+            return None;
+        }
+        let c_str: *const std::os::raw::c_char = msg_send![bundle_id, UTF8String];
+        if c_str.is_null() {
+            return None;
+        }
+        let bid = std::ffi::CStr::from_ptr(c_str).to_string_lossy();
+        AiApp::from_bundle_id(&bid)
+    }
+}
+
+/// Copy an AX attribute value (+1 reference; caller releases).
+fn ax_copy_attr(elem: *const c_void, attr: &str) -> Option<*const c_void> {
+    let a = cfstr(attr);
+    let mut val: *const c_void = std::ptr::null();
+    let err = unsafe { AXUIElementCopyAttributeValue(elem, a, &mut val) };
+    unsafe { core_foundation::base::CFRelease(a) };
+    if err == 0 && !val.is_null() { Some(val) } else { None }
+}
+
+/// Read a string-valued AX attribute.
+fn ax_string(elem: *const c_void, attr: &str) -> Option<String> {
+    let val = ax_copy_attr(elem, attr)?;
+    use core_foundation::base::TCFType;
+    let s = unsafe {
+        core_foundation::string::CFString::wrap_under_create_rule(
+            val as core_foundation::string::CFStringRef,
+        )
+        .to_string()
+    };
+    Some(s)
+}
+
+/// Children of an AX element (each +1; caller releases).
+fn ax_children(elem: *const c_void) -> Vec<*const c_void> {
+    let mut out = Vec::new();
+    if let Some(val) = ax_copy_attr(elem, "AXChildren") {
+        unsafe {
+            let count = CFArrayGetCount(val);
+            for i in 0..count {
+                let child = CFArrayGetValueAtIndex(val, i);
+                if !child.is_null() {
+                    core_foundation::base::CFRetain(child);
+                    out.push(child);
+                }
+            }
+            core_foundation::base::CFRelease(val);
+        }
+    }
+    out
+}
+
+/// Depth- and budget-limited search for a "stop" button — present while the
+/// app is streaming a response, absent (back to "send") when it's done.
+/// Per-node child cap: a long list (sidebar, transcript) would otherwise consume
+/// the whole walk budget before reaching the composer's Send/Stop button.
+const AX_MAX_CHILDREN: usize = 30;
+
+/// Collect labels of all AXButtons in an element's subtree (depth/budget
+/// limited so a large Electron tree stays cheap to walk at 1 Hz).
+fn ax_collect_buttons(
+    elem: *const c_void,
+    depth: u32,
+    budget: &mut u32,
+    deadline: std::time::Instant,
+    out: &mut Vec<String>,
+) {
+    if depth == 0 || *budget == 0 || std::time::Instant::now() >= deadline {
+        return;
+    }
+    *budget -= 1;
+    let role = ax_string(elem, "AXRole").unwrap_or_default();
+    let label = ax_string(elem, "AXTitle")
+        .or_else(|| ax_string(elem, "AXDescription"))
+        .or_else(|| ax_string(elem, "AXHelp"))
+        .or_else(|| ax_string(elem, "AXValue"))
+        .unwrap_or_default();
+    if let Some(formatted) = ax_format_label(&role, &label) {
+        out.push(formatted);
+    }
+    for (i, child) in ax_children(elem).into_iter().enumerate() {
+        if i < AX_MAX_CHILDREN {
+            ax_collect_buttons(child, depth - 1, budget, deadline, out);
+        }
+        unsafe { core_foundation::base::CFRelease(child) };
+    }
+}
+
+/// Button labels in an app's UI. A breadth-capped, time/node-bounded full walk:
+/// the cap keeps a huge Electron tree (big sidebar, long transcript) from
+/// stalling us before we reach the composer's Send/Stop button.
+fn ax_button_labels(pid: i32) -> Vec<String> {
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return Vec::new();
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app, 0.3) };
+    // Electron/Chromium apps (e.g. Claude) only expose their web-content AX tree
+    // when an assistive client asks. Set these so the buttons appear at all.
+    unsafe {
+        let a1 = cfstr("AXManualAccessibility");
+        AXUIElementSetAttributeValue(app, a1, kCFBooleanTrue);
+        core_foundation::base::CFRelease(a1);
+        let a2 = cfstr("AXEnhancedUserInterface");
+        AXUIElementSetAttributeValue(app, a2, kCFBooleanTrue);
+        core_foundation::base::CFRelease(a2);
+    }
+    let mut out = Vec::new();
+    let mut budget: u32 = 1000;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    ax_collect_buttons(app, 18, &mut budget, deadline, &mut out);
+    unsafe { core_foundation::base::CFRelease(app) };
+    out
+}
+
+/// Format an AX element's role+label (`Button:Send`) for matching/display, or
+/// None if the element is unlabeled.
+fn ax_format_label(role: &str, label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let r = role.strip_prefix("AX").unwrap_or(role);
+    let l: String = label.chars().take(40).collect();
+    Some(format!("{}:{}", r, l))
+}
+
+/// Whether a button label marks the "generating" stop control.
+fn label_indicates_stop(label: &str) -> bool {
+    label.to_lowercase().contains("stop")
+}
+
+/// Next streaming-streak count for the network detector.
+fn next_streak(streak: u32, now_streaming: bool) -> u32 {
+    if now_streaming {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+/// Whether the app currently shows a "stop" button (i.e. is generating).
+fn ax_app_has_stop_button(pid: i32) -> bool {
+    ax_button_labels(pid).iter().any(|l| label_indicates_stop(l))
+}
+
+/// Detector: watch the frontmost AI app's composer Send/Stop control; a
+/// Stop->Send transition (generating -> idle) marks a finished response. This
+/// covers the "watching it finish" case that notifications don't.
+struct AxButtonDetector {
+    generating: std::collections::HashMap<AiApp, bool>,
+}
+
+impl AxButtonDetector {
+    fn new() -> Self {
+        Self { generating: std::collections::HashMap::new() }
+    }
+}
+
+impl CompletionDetector for AxButtonDetector {
+    fn source_enabled(&self) -> bool {
+        WATCHER_SRC_AX.load(Ordering::SeqCst) && has_accessibility_permission()
+    }
+
+    fn reset(&mut self) {
+        self.generating.clear();
+    }
+
+    fn poll(&mut self) -> Vec<DoneSignal> {
+        let mut signals = Vec::new();
+        // Only the frontmost app's AX tree is reliably populated.
+        let app = match frontmost_ai_app() {
+            Some(a) => a,
+            None => {
+                self.generating.clear();
+                return signals;
+            }
+        };
+        let pid = match ai_app_pid(app) {
+            Some(p) => p,
+            None => return signals,
+        };
+        let now_generating = ax_button_labels(pid).iter().any(|l| label_indicates_stop(l));
+        let was = self.generating.insert(app, now_generating).unwrap_or(false);
+        if was && !now_generating {
+            signals.push(DoneSignal { app, source: "ax-button" });
+        }
+        signals
+    }
+}
+
+// ── Browser bridge detector ─────────────────────────────────────────────────
+
+/// Map the marker the browser bridge writes to an AiApp.
+fn browser_done_app(content: &str) -> Option<AiApp> {
+    match content.trim() {
+        "claude" => Some(AiApp::Claude),
+        "chatgpt" => Some(AiApp::ChatGpt),
+        _ => None,
+    }
+}
+
+/// Detector: the browser extension's native host writes the app name to
+/// `~/.config/haalp/.browser_done` when a web ChatGPT/Claude response finishes;
+/// we watch that file's mtime. Covers browser usage; needs no permission.
+struct BrowserBridgeDetector {
+    last_mtime: Option<std::time::SystemTime>,
+    primed: bool,
+}
+
+impl BrowserBridgeDetector {
+    fn new() -> Self {
+        Self { last_mtime: None, primed: false }
+    }
+}
+
+impl CompletionDetector for BrowserBridgeDetector {
+    fn source_enabled(&self) -> bool {
+        WATCHER_SRC_BROWSER.load(Ordering::SeqCst)
+    }
+
+    fn reset(&mut self) {
+        self.last_mtime = None;
+        self.primed = false;
+    }
+
+    fn poll(&mut self) -> Vec<DoneSignal> {
+        let mut signals = Vec::new();
+        let path = match config_path(".browser_done") {
+            Some(p) => p,
+            None => return signals,
+        };
+        let mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(_) => return signals,
+        };
+        if !self.primed {
+            self.primed = true;
+            self.last_mtime = Some(mtime);
+            return signals;
+        }
+        if self.last_mtime != Some(mtime) {
+            self.last_mtime = Some(mtime);
+            let app = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|c| browser_done_app(&c))
+                .unwrap_or(AiApp::Claude);
+            signals.push(DoneSignal { app, source: "browser" });
+        }
+        signals
+    }
+}
+
+/// Start the AI Watcher background thread: poll the detector ensemble each
+/// second, fuse signals, and fire per-app notifications (debounced by the
+/// cooldown). Fires regardless of focus.
 fn start_watcher_thread() {
     thread::spawn(|| {
-        let mut detector = WatcherIdleDetector::new();
-        let mut last_title: Option<String> = None;
-        let mut cooldown_until = std::time::Instant::now();
-        let mut was_away = false;
+        if has_full_disk_access() {
+            log_error("AI Watcher: Full Disk Access granted — notification detector active");
+        } else {
+            log_error("AI Watcher: no Full Disk Access — notification detector idle (grant via AI Watcher menu or System Settings > Privacy > Full Disk Access)");
+        }
+        if has_accessibility_permission() {
+            log_error("AI Watcher: Accessibility granted — Send/Stop detector active");
+        } else {
+            log_error("AI Watcher: no Accessibility — Send/Stop detector idle (grant in System Settings > Privacy & Security > Accessibility)");
+        }
+        let mut detectors: Vec<Box<dyn CompletionDetector>> = vec![
+            Box::new(NotificationDbDetector::new()),
+            Box::new(NetworkIdleDetector::new()),
+            Box::new(AxButtonDetector::new()),
+            Box::new(BrowserBridgeDetector::new()),
+            Box::new(TitleBellDetector::new()),
+        ];
+        let mut cooldown: std::collections::HashMap<AiApp, std::time::Instant> =
+            std::collections::HashMap::new();
 
         loop {
             thread::sleep(Duration::from_millis(1000));
+            let watcher_on = WATCHER_ENABLED.load(Ordering::SeqCst);
+            let now = std::time::Instant::now();
 
-            if !WATCHER_ENABLED.load(Ordering::SeqCst) {
-                detector.reset();
-                last_title = None;
-                was_away = false;
-                continue;
-            }
-
-            // Check if Claude Desktop is running
-            if !is_claude_running() {
-                detector.reset();
-                last_title = None;
-                was_away = false;
-                continue;
-            }
-
-            // Check if user is away from Claude
-            let frontmost = get_frontmost_bundle_id().unwrap_or_default();
-            let user_in_claude = frontmost == CLAUDE_BUNDLE_ID;
-
-            if user_in_claude {
-                // User is looking at Claude — reset detector, mark as not away
-                detector.reset();
-                last_title = None;
-                was_away = false;
-                continue;
-            }
-
-            // User is away from Claude
-            was_away = true;
-
-            // Check cooldown
-            if std::time::Instant::now() < cooldown_until {
-                continue;
-            }
-
-            // Signal A: Check window title for bell icon
-            let current_title = get_claude_title_osascript();
-            let title_changed = current_title != last_title;
-
-            if title_changed {
-                // Title changed → UI activity
-                detector.on_event();
-
-                // Check for bell icon in title (Claude shows 🔔 when done)
-                if let Some(ref title) = current_title {
-                    if title.contains('🔔') || title.contains('\u{1F514}') {
-                        // Bell icon detected — notify immediately
-                        if was_away {
-                            notify_ai_complete();
-                            cooldown_until = std::time::Instant::now()
-                                + Duration::from_millis(WATCHER_COOLDOWN_MS);
-                            detector.reset();
-                            last_title = current_title;
-                            continue;
-                        }
-                    }
+            for det in detectors.iter_mut() {
+                if !watcher_on || !det.source_enabled() {
+                    det.reset();
+                    continue;
                 }
-                last_title = current_title;
-            }
-
-            // Signal B: Check idle timeout (title stopped changing after activity)
-            if detector.check_idle() && was_away {
-                notify_ai_complete();
-                cooldown_until = std::time::Instant::now()
-                    + Duration::from_millis(WATCHER_COOLDOWN_MS);
+                for sig in det.poll() {
+                    if !sig.app.enabled() {
+                        continue;
+                    }
+                    if in_cooldown(cooldown.get(&sig.app).copied(), now) {
+                        continue;
+                    }
+                    log_error(&format!(
+                        "AI Watcher: {} finished (via {})",
+                        sig.app.label(),
+                        sig.source
+                    ));
+                    notify_ai_complete(sig.app);
+                    cooldown.insert(sig.app, now + Duration::from_millis(WATCHER_COOLDOWN_MS));
+                }
             }
         }
     });
@@ -572,10 +1348,19 @@ fn start_watcher_thread() {
 // ============================================================================
 
 fn get_model_path() -> Option<std::path::PathBuf> {
-    let home = env::var_os("HOME")?;
+    let home = home_dir()?;
     let path = std::path::Path::new(&home)
         .join(".config/haalp/models/ggml-large-v3-turbo.bin");
-    if path.exists() { Some(path) } else { None }
+    if path.exists() {
+        Some(path)
+    } else {
+        log_error(&format!(
+            "Whisper model not found at {} ($HOME env was {})",
+            path.display(),
+            if env::var_os("HOME").is_some() { "set" } else { "UNSET" }
+        ));
+        None
+    }
 }
 
 fn load_whisper_model(path: &std::path::Path) -> Result<WhisperContext, String> {
@@ -614,11 +1399,7 @@ fn transcribe_local(
     }).ok()?;
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    let lang = match LANGUAGE_MODE.load(Ordering::SeqCst) {
-        1 => Some("es"),
-        2 => None, // auto-detect
-        _ => Some("en"),
-    };
+    let lang = whisper_language(LANGUAGE_MODE.load(Ordering::SeqCst));
     params.set_language(lang);
     params.set_print_special(false);
     params.set_print_progress(false);
@@ -628,11 +1409,7 @@ fn transcribe_local(
     params.set_no_context(true);
     params.set_n_threads(8);
 
-    let prompt = if !keywords.is_empty() {
-        keywords.join(", ")
-    } else {
-        String::new()
-    };
+    let prompt = build_initial_prompt(keywords);
     if !prompt.is_empty() {
         params.set_initial_prompt(&prompt);
     }
@@ -718,6 +1495,13 @@ extern "C" {}
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout: f32) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
         attribute: *const c_void,
@@ -1210,16 +1994,16 @@ unsafe fn show_onboarding_step(step: u8) {
 
 extern "C" fn onboarding_back(_this: &Object, _cmd: Sel, _sender: id) {
     unsafe {
-        if ONBOARDING_STEP > 0 {
-            show_onboarding_step(ONBOARDING_STEP - 1);
+        if let Some(step) = prev_onboarding_step(ONBOARDING_STEP) {
+            show_onboarding_step(step);
         }
     }
 }
 
 extern "C" fn onboarding_next(_this: &Object, _cmd: Sel, _sender: id) {
     unsafe {
-        if ONBOARDING_STEP < 3 {
-            show_onboarding_step(ONBOARDING_STEP + 1);
+        if let Some(step) = next_onboarding_step(ONBOARDING_STEP) {
+            show_onboarding_step(step);
         } else {
             POLLING_PERMISSIONS.store(false, Ordering::SeqCst);
             // Close wizard
@@ -1269,6 +2053,10 @@ extern "C" fn open_accessibility(_this: &Object, _cmd: Sel, _sender: id) {
             open_system_settings("Accessibility");
         }
     }
+}
+
+extern "C" fn open_full_disk_access(_this: &Object, _cmd: Sel, _sender: id) {
+    open_system_settings("AllFiles");
 }
 
 extern "C" fn open_dictation(_this: &Object, _cmd: Sel, _sender: id) {
@@ -1428,17 +2216,19 @@ fn any_permission_missing() -> bool {
 fn init_audio_stream(state: &Arc<AppState>) {
     // Check microphone permission before accessing audio hardware.
     // CoreAudio can kill the process if mic permission is not granted.
-    let mic_status = get_microphone_auth_status();
-    if mic_status == 0 {
-        // Not determined — request access, which triggers the system dialog
-        request_microphone_access();
-        log_error("Microphone permission not yet determined — requesting access");
-        return;
-    }
-    if mic_status == 1 || mic_status == 2 {
-        // Restricted or denied
-        log_error("Microphone permission denied — open System Settings to grant access");
-        return;
+    match mic_gate(get_microphone_auth_status()) {
+        MicGate::Request => {
+            // Not determined — request access, which triggers the system dialog
+            request_microphone_access();
+            log_error("Microphone permission not yet determined — requesting access");
+            return;
+        }
+        MicGate::Denied => {
+            // Restricted or denied
+            log_error("Microphone permission denied — open System Settings to grant access");
+            return;
+        }
+        MicGate::Proceed => {}
     }
 
     // Wrap in catch_unwind as a safety net against CoreAudio crashes
@@ -1527,6 +2317,16 @@ fn stop_recording(state: &Arc<AppState>) {
     }
 
     let sample_rate = state.sample_rate.load(Ordering::SeqCst);
+    // Diagnostic: peak amplitude tells silence (mic) apart from a transcription
+    // miss. ~0.000 = the mic captured silence; >0.05 = real audio was recorded.
+    let peak = audio.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    log_error(&format!(
+        "Recording captured: {} samples @ {} Hz, peak {:.4} (~{:.1}s)",
+        audio.len(),
+        sample_rate,
+        peak,
+        audio.len() as f32 / sample_rate.max(1) as f32
+    ));
     let keywords = state.keywords.clone();
     let whisper_ctx = Arc::clone(&state.whisper_ctx);
 
@@ -1595,6 +2395,9 @@ fn check_input_monitoring_permission() -> bool {
 }
 
 fn show_alert(title: &str, message: &str) {
+    // Record every alert in error.log before showing it, so it can be reviewed
+    // even if the dialog is dismissed before it's read.
+    log_error(&format!("ALERT — {}: {}", title, message));
     unsafe {
         let _pool = NSAutoreleasePool::new(nil);
         let alert: id = msg_send![class!(NSAlert), new];
@@ -1615,8 +2418,7 @@ extern "C" fn toggle_auto_return(_this: &Object, _cmd: Sel, _sender: id) {
             let _: () = msg_send![AUTO_RETURN_ITEM as id, setState: state];
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("haalp").join("auto_return");
+    if let Some(path) = config_path("auto_return") {
         if new_val {
             let _ = std::fs::write(&path, "1");
         } else {
@@ -1627,7 +2429,7 @@ extern "C" fn toggle_auto_return(_this: &Object, _cmd: Sel, _sender: id) {
 
 extern "C" fn toggle_bilingual(_this: &Object, _cmd: Sel, _sender: id) {
     let current = LANGUAGE_MODE.load(Ordering::SeqCst);
-    let new_val = if current == 2 { 0 } else { 2 };
+    let new_val = next_language_mode(current);
     LANGUAGE_MODE.store(new_val, Ordering::SeqCst);
     unsafe {
         if !LANGUAGE_ITEM.is_null() {
@@ -1635,8 +2437,7 @@ extern "C" fn toggle_bilingual(_this: &Object, _cmd: Sel, _sender: id) {
             let _: () = msg_send![LANGUAGE_ITEM as id, setState: state];
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("haalp").join("language");
+    if let Some(path) = config_path("language") {
         if new_val == 2 {
             let _ = std::fs::write(&path, "2");
         } else {
@@ -1654,8 +2455,7 @@ extern "C" fn toggle_highlight(_this: &Object, _cmd: Sel, _sender: id) {
             let _: () = msg_send![HIGHLIGHT_ITEM as id, setState: state];
         }
     }
-    if let Some(home) = env::var_os("HOME") {
-        let path = std::path::Path::new(&home).join(".config").join("haalp").join("highlight");
+    if let Some(path) = config_path("highlight") {
         if new_val {
             let _ = std::fs::remove_file(&path); // default is on, so remove to reset
         } else {
@@ -1665,7 +2465,7 @@ extern "C" fn toggle_highlight(_this: &Object, _cmd: Sel, _sender: id) {
 }
 
 extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
-    if let Some(home) = env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let path = std::path::Path::new(&home)
             .join(".config")
             .join("haalp")
@@ -1679,7 +2479,7 @@ extern "C" fn edit_keywords(_this: &Object, _cmd: Sel, _sender: id) {
 }
 
 fn write_watcher_config(name: &str, enabled: bool) {
-    if let Some(home) = env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         let path = std::path::Path::new(&home).join(".config").join("haalp").join(name);
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if enabled {
@@ -1711,6 +2511,13 @@ watcher_toggle!(toggle_watcher_sound, WATCHER_SOUND, WATCHER_SOUND_ITEM, "watche
 watcher_toggle!(toggle_watcher_desktop, WATCHER_DESKTOP, WATCHER_DESKTOP_ITEM, "watcher_desktop");
 watcher_toggle!(toggle_watcher_flash, WATCHER_FLASH, WATCHER_FLASH_ITEM, "watcher_flash");
 watcher_toggle!(toggle_watcher_bounce, WATCHER_BOUNCE, WATCHER_BOUNCE_ITEM, "watcher_bounce");
+watcher_toggle!(toggle_watcher_app_claude, WATCHER_APP_CLAUDE, WATCHER_APP_CLAUDE_ITEM, "watcher_app_claude");
+watcher_toggle!(toggle_watcher_app_chatgpt, WATCHER_APP_CHATGPT, WATCHER_APP_CHATGPT_ITEM, "watcher_app_chatgpt");
+watcher_toggle!(toggle_watcher_src_notifdb, WATCHER_SRC_NOTIFDB, WATCHER_SRC_NOTIFDB_ITEM, "watcher_src_notifdb");
+watcher_toggle!(toggle_watcher_src_network, WATCHER_SRC_NETWORK, WATCHER_SRC_NETWORK_ITEM, "watcher_src_network");
+watcher_toggle!(toggle_watcher_src_ax, WATCHER_SRC_AX, WATCHER_SRC_AX_ITEM, "watcher_src_ax");
+watcher_toggle!(toggle_watcher_src_browser, WATCHER_SRC_BROWSER, WATCHER_SRC_BROWSER_ITEM, "watcher_src_browser");
+watcher_toggle!(toggle_watcher_src_title, WATCHER_SRC_TITLE, WATCHER_SRC_TITLE_ITEM, "watcher_src_title");
 
 extern "C" fn do_nothing(_this: &Object, _cmd: Sel, _sender: id) {}
 
@@ -1794,6 +2601,38 @@ fn register_menu_handler_class() {
             sel!(toggleWatcherBounce:),
             toggle_watcher_bounce as extern "C" fn(&Object, Sel, id),
         );
+        decl.add_method(
+            sel!(toggleWatcherAppClaude:),
+            toggle_watcher_app_claude as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherAppChatgpt:),
+            toggle_watcher_app_chatgpt as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSrcNotifdb:),
+            toggle_watcher_src_notifdb as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSrcNetwork:),
+            toggle_watcher_src_network as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSrcAx:),
+            toggle_watcher_src_ax as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSrcBrowser:),
+            toggle_watcher_src_browser as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(toggleWatcherSrcTitle:),
+            toggle_watcher_src_title as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            sel!(openFullDiskAccess:),
+            open_full_disk_access as extern "C" fn(&Object, Sel, id),
+        );
     }
     decl.register();
 }
@@ -1868,11 +2707,14 @@ unsafe fn create_status_item() {
     WATCHER_ENABLED_ITEM = watcher_enabled_item as *mut Object;
     let _: () = msg_send![watcher_submenu, addItem: watcher_enabled_item];
 
-    // Claude Desktop (always on for now — v1 only supports Claude)
-    let claude_item = make_menu_item("Claude Desktop", sel!(doNothing:), handler);
-    let _: () = msg_send![claude_item, setState: 1_i64];
-    let _: () = msg_send![claude_item, setEnabled: false];
+    // Watched apps
+    let claude_item = make_toggle_item("Claude Desktop", sel!(toggleWatcherAppClaude:), handler, &WATCHER_APP_CLAUDE);
+    WATCHER_APP_CLAUDE_ITEM = claude_item as *mut Object;
     let _: () = msg_send![watcher_submenu, addItem: claude_item];
+
+    let chatgpt_item = make_toggle_item("ChatGPT", sel!(toggleWatcherAppChatgpt:), handler, &WATCHER_APP_CHATGPT);
+    WATCHER_APP_CHATGPT_ITEM = chatgpt_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: chatgpt_item];
 
     let sep: id = msg_send![class!(NSMenuItem), separatorItem];
     let _: () = msg_send![watcher_submenu, addItem: sep];
@@ -1892,6 +2734,34 @@ unsafe fn create_status_item() {
     let bounce_item = make_toggle_item("Dock bounce", sel!(toggleWatcherBounce:), handler, &WATCHER_BOUNCE);
     WATCHER_BOUNCE_ITEM = bounce_item as *mut Object;
     let _: () = msg_send![watcher_submenu, addItem: bounce_item];
+
+    let src_sep: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![watcher_submenu, addItem: src_sep];
+
+    let notifdb_item = make_toggle_item("Detect via notifications", sel!(toggleWatcherSrcNotifdb:), handler, &WATCHER_SRC_NOTIFDB);
+    WATCHER_SRC_NOTIFDB_ITEM = notifdb_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: notifdb_item];
+
+    let network_item = make_toggle_item("Detect via network activity", sel!(toggleWatcherSrcNetwork:), handler, &WATCHER_SRC_NETWORK);
+    WATCHER_SRC_NETWORK_ITEM = network_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: network_item];
+
+    let ax_item = make_toggle_item("Detect via Send/Stop button", sel!(toggleWatcherSrcAx:), handler, &WATCHER_SRC_AX);
+    WATCHER_SRC_AX_ITEM = ax_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: ax_item];
+
+    let browser_item = make_toggle_item("Detect via browser", sel!(toggleWatcherSrcBrowser:), handler, &WATCHER_SRC_BROWSER);
+    WATCHER_SRC_BROWSER_ITEM = browser_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: browser_item];
+
+    let title_item = make_toggle_item("Detect via window title", sel!(toggleWatcherSrcTitle:), handler, &WATCHER_SRC_TITLE);
+    WATCHER_SRC_TITLE_ITEM = title_item as *mut Object;
+    let _: () = msg_send![watcher_submenu, addItem: title_item];
+
+    let fda_sep: id = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![watcher_submenu, addItem: fda_sep];
+    let fda_item = make_menu_item("Grant Full Disk Access\u{2026}", sel!(openFullDiskAccess:), handler);
+    let _: () = msg_send![watcher_submenu, addItem: fda_item];
 
     let watcher_menu_item = make_menu_item("AI Watcher", sel!(doNothing:), handler);
     let _: () = msg_send![watcher_menu_item, setSubmenu: watcher_submenu];
@@ -1921,7 +2791,7 @@ fn update_status_icon(recording: bool) {
         if STATUS_ITEM.is_null() {
             return;
         }
-        let title = if recording { "🔴" } else { "🟠" };
+        let title = status_icon(recording);
         let title_str = NSString::alloc(nil).init_str(title);
         let button: id = msg_send![STATUS_ITEM as id, button];
         let _: () = msg_send![button, setTitle: title_str];
@@ -1944,27 +2814,25 @@ fn run_event_tap(state: Arc<AppState>) {
         vec![CGEventType::FlagsChanged],
         move |_, _, event| {
             let flags = event.get_flags().bits();
-            let fn_pressed = (flags & FN_KEY_FLAG) != 0;
-            let option_pressed = (flags & OPTION_KEY_FLAG) != 0;
-            let shift_pressed = (flags & SHIFT_KEY_FLAG) != 0;
             let use_fn = state_for_callback.use_fn_key.load(Ordering::SeqCst);
-            let key_pressed = if use_fn { fn_pressed } else { option_pressed };
+            let key_pressed = key_pressed_from_flags(flags, use_fn);
+            let shift_pressed = flag_set(flags, SHIFT_KEY_FLAG);
 
-            if fn_pressed && !fn_detected_clone.load(Ordering::SeqCst) {
+            if flag_set(flags, FN_KEY_FLAG) && !fn_detected_clone.load(Ordering::SeqCst) {
                 fn_detected_clone.store(true, Ordering::SeqCst);
             }
 
             let prev_pressed = was_pressed_clone.load(Ordering::SeqCst);
 
             // If Shift is pressed at any point during recording, engage the brake
-            if prev_pressed && shift_pressed {
+            if should_engage_brake(prev_pressed, shift_pressed) {
                 SHIFT_BRAKE.store(true, Ordering::SeqCst);
             }
 
-            if key_pressed && !prev_pressed {
-                start_recording(&state_for_callback);
-            } else if !key_pressed && prev_pressed {
-                stop_recording(&state_for_callback);
+            match recording_transition(key_pressed, prev_pressed) {
+                RecordingTransition::Start => start_recording(&state_for_callback),
+                RecordingTransition::Stop => stop_recording(&state_for_callback),
+                RecordingTransition::None => {}
             }
 
             was_pressed_clone.store(key_pressed, Ordering::SeqCst);
@@ -2065,7 +2933,7 @@ fn press_return() {
 
 fn paste_and_maybe_return() {
     paste_with_cgevent();
-    if AUTO_RETURN.load(Ordering::SeqCst) && !SHIFT_BRAKE.load(Ordering::SeqCst) {
+    if should_press_return(AUTO_RETURN.load(Ordering::SeqCst), SHIFT_BRAKE.load(Ordering::SeqCst)) {
         thread::sleep(Duration::from_millis(50));
         press_return();
     }
@@ -2076,6 +2944,14 @@ fn paste_and_maybe_return() {
 // ============================================================================
 
 fn main() {
+    // Record startup and route panics to error.log. The app runs headless
+    // (launched via `open`), so without this a crash or a quickly-dismissed
+    // error dialog would leave no trace. Reviewable at ~/.config/haalp/error.log.
+    log_error(&format!("Haalp {} starting", env!("CARGO_PKG_VERSION")));
+    std::panic::set_hook(Box::new(|info| {
+        log_error(&format!("PANIC: {}", info));
+    }));
+
     let model_path = match get_model_path() {
         Some(p) => p,
         None => {
@@ -2116,6 +2992,29 @@ fn main() {
     }
     if read_config_file("watcher_bounce").map_or(false, |v| v == "0") {
         WATCHER_BOUNCE.store(false, Ordering::SeqCst);
+    }
+    // Per-app and per-detector-source toggles (on by default; "0" disables).
+    if read_config_file("watcher_app_claude").map_or(false, |v| v == "0") {
+        WATCHER_APP_CLAUDE.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_app_chatgpt").map_or(false, |v| v == "0") {
+        WATCHER_APP_CHATGPT.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_src_notifdb").map_or(false, |v| v == "0") {
+        WATCHER_SRC_NOTIFDB.store(false, Ordering::SeqCst);
+    }
+    // Network detector defaults OFF (heuristic, noisier); enable with "1".
+    if read_config_file("watcher_src_network").map_or(false, |v| v == "1") {
+        WATCHER_SRC_NETWORK.store(true, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_src_ax").map_or(false, |v| v == "0") {
+        WATCHER_SRC_AX.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_src_browser").map_or(false, |v| v == "0") {
+        WATCHER_SRC_BROWSER.store(false, Ordering::SeqCst);
+    }
+    if read_config_file("watcher_src_title").map_or(false, |v| v == "0") {
+        WATCHER_SRC_TITLE.store(false, Ordering::SeqCst);
     }
 
     // Load language preference (0=English, 1=Spanish, 2=Bilingual)
@@ -2739,11 +3638,14 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn is_first_launch_false_when_no_home() {
+    fn is_first_launch_does_not_panic_without_home_env() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
         let orig = std::env::var_os("HOME");
         std::env::remove_var("HOME");
-        // With no HOME, is_first_launch should return false (can't check)
-        assert!(!is_first_launch());
+        // Home resolution now falls back to NSHomeDirectory() when $HOME is
+        // unset, so this must resolve without panicking (the boolean it returns
+        // depends on the machine's real onboarded marker).
+        let _ = is_first_launch();
         // Restore
         if let Some(v) = orig {
             std::env::set_var("HOME", v);
@@ -2864,24 +3766,374 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn get_frontmost_bundle_id_returns_something() {
-        // Should return Some on a running macOS system (there's always a frontmost app)
-        let result = get_frontmost_bundle_id();
-        // In test environment this may or may not work, but should not panic
-        if let Some(bid) = result {
-            assert!(!bid.is_empty());
+    fn is_ai_app_running_returns_bool() {
+        let _ = is_ai_app_running(AiApp::Claude);
+        let _ = is_ai_app_running(AiApp::ChatGpt);
+    }
+
+    #[test]
+    fn get_ai_title_does_not_panic() {
+        let _ = get_ai_title(AiApp::Claude);
+        let _ = get_ai_title(AiApp::ChatGpt);
+    }
+
+    // ========================================================================
+    // AI completion-detection ensemble
+    // ========================================================================
+
+    #[test]
+    fn aiapp_bundle_id_roundtrips() {
+        for app in AiApp::ALL {
+            assert_eq!(AiApp::from_bundle_id(app.bundle_id()), Some(app));
+        }
+        assert_eq!(AiApp::from_bundle_id("com.anthropic.claudefordesktop"), Some(AiApp::Claude));
+        assert_eq!(AiApp::from_bundle_id("com.openai.chat"), Some(AiApp::ChatGpt));
+        assert_eq!(AiApp::from_bundle_id("com.apple.Safari"), None);
+    }
+
+    #[test]
+    fn parse_id_int_rows_basic() {
+        let out = "com.openai.chat|42\ncom.anthropic.claudefordesktop|7\n";
+        assert_eq!(
+            parse_id_int_rows(out),
+            vec![(AiApp::ChatGpt, 42), (AiApp::Claude, 7)]
+        );
+    }
+
+    #[test]
+    fn parse_id_int_rows_skips_unknown_and_malformed() {
+        let out = "com.apple.mail|9\ngarbage line\ncom.openai.chat|notanumber\ncom.openai.chat|5";
+        assert_eq!(parse_id_int_rows(out), vec![(AiApp::ChatGpt, 5)]);
+    }
+
+    #[test]
+    fn parse_id_int_rows_empty() {
+        assert!(parse_id_int_rows("").is_empty());
+    }
+
+    #[test]
+    fn parse_nettop_samples_splits_blocks_and_strips_pid() {
+        let out = ",bytes_in,\nClaude.77550,100,\nClaude Helper.77557,200,\n,bytes_in,\nClaude.77550,150,\nClaude Helper.77557,900,\n";
+        let s = parse_nettop_samples(out);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], vec![("Claude".to_string(), 100), ("Claude Helper".to_string(), 200)]);
+        assert_eq!(s[1], vec![("Claude".to_string(), 150), ("Claude Helper".to_string(), 900)]);
+    }
+
+    #[test]
+    fn app_bytes_sums_by_case_sensitive_prefix() {
+        let sample = vec![
+            ("Claude".to_string(), 100),
+            ("Claude Helper".to_string(), 900),
+            ("claude".to_string(), 5000), // lowercase CLI — excluded
+            ("ChatGPT".to_string(), 42),
+        ];
+        assert_eq!(app_bytes(&sample, AiApp::Claude), 1000); // 100 + 900, not the CLI
+        assert_eq!(app_bytes(&sample, AiApp::ChatGpt), 42);
+    }
+
+    #[test]
+    fn badge_is_completion_logic() {
+        assert!(badge_is_completion(0, 1)); // 0 -> 1
+        assert!(badge_is_completion(2, 5)); // increased
+        assert!(!badge_is_completion(3, 3)); // unchanged
+        assert!(!badge_is_completion(5, 2)); // decreased (cleared)
+        assert!(!badge_is_completion(0, 0));
+    }
+
+    #[test]
+    fn network_completion_logic() {
+        // Fires only after a sustained stream goes idle.
+        assert!(network_completion(NET_MIN_STREAM_TICKS, false));
+        assert!(network_completion(NET_MIN_STREAM_TICKS + 5, false));
+        assert!(!network_completion(NET_MIN_STREAM_TICKS - 1, false)); // too brief
+        assert!(!network_completion(NET_MIN_STREAM_TICKS, true)); // still streaming
+        assert!(!network_completion(0, false));
+    }
+
+    #[test]
+    fn in_cooldown_logic() {
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(1);
+        assert!(in_cooldown(Some(later), now)); // until is in the future
+        assert!(!in_cooldown(Some(now), later)); // until has passed
+        assert!(!in_cooldown(None, now));
+    }
+
+    #[test]
+    fn browser_done_app_maps_known_sites() {
+        assert_eq!(browser_done_app("claude"), Some(AiApp::Claude));
+        assert_eq!(browser_done_app("chatgpt\n"), Some(AiApp::ChatGpt));
+        assert_eq!(browser_done_app("ai"), None);
+        assert_eq!(browser_done_app(""), None);
+    }
+
+    #[test]
+    fn aiapp_labels() {
+        assert_eq!(AiApp::Claude.label(), "Claude");
+        assert_eq!(AiApp::ChatGpt.label(), "ChatGPT");
+    }
+
+    #[test]
+    fn ax_format_label_formats_and_filters() {
+        assert_eq!(ax_format_label("AXButton", "Send"), Some("Button:Send".to_string()));
+        assert_eq!(
+            ax_format_label("AXMenuItem", "  Compose  "),
+            Some("MenuItem:Compose".to_string())
+        );
+        assert_eq!(ax_format_label("AXButton", ""), None);
+        assert_eq!(ax_format_label("AXButton", "   "), None);
+        // Unknown role passes through; label truncates to 40 chars.
+        let out = ax_format_label("Custom", &"x".repeat(50)).unwrap();
+        assert_eq!(out, format!("Custom:{}", "x".repeat(40)));
+    }
+
+    #[test]
+    fn label_indicates_stop_logic() {
+        assert!(label_indicates_stop("Stop generating"));
+        assert!(label_indicates_stop("Button:Stop response"));
+        assert!(label_indicates_stop("STOP"));
+        assert!(!label_indicates_stop("Send"));
+        assert!(!label_indicates_stop(""));
+    }
+
+    #[test]
+    fn next_streak_accumulates_and_resets() {
+        assert_eq!(next_streak(0, true), 1);
+        assert_eq!(next_streak(2, true), 3);
+        assert_eq!(next_streak(5, false), 0); // idle resets
+        assert_eq!(next_streak(u32::MAX, true), u32::MAX); // saturates
+    }
+
+    #[test]
+    fn notif_db_path_under_group_containers() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/tmp/haalp_ndb");
+        assert_eq!(
+            notif_db_path(),
+            Some(std::path::PathBuf::from(
+                "/tmp/haalp_ndb/Library/Group Containers/group.com.apple.usernoted/db2/db"
+            ))
+        );
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
         }
     }
 
     #[test]
-    fn is_claude_running_returns_bool() {
-        // Just exercise the function — it should not panic
-        let _ = is_claude_running();
+    fn has_full_disk_access_returns_bool() {
+        let _ = has_full_disk_access();
     }
 
     #[test]
-    fn get_claude_title_osascript_does_not_panic() {
-        // Exercise the function — returns None if Claude isn't running
-        let _ = get_claude_title_osascript();
+    fn frontmost_ai_app_does_not_panic() {
+        let _ = frontmost_ai_app();
+    }
+
+    // ========================================================================
+    // Permission, AX and CoreFoundation queries (read-only — exercise without
+    // asserting a specific value, since results depend on the host's grants)
+    // ========================================================================
+
+    #[test]
+    fn has_input_monitoring_permission_returns_bool() {
+        let _ = has_input_monitoring_permission();
+    }
+
+    #[test]
+    fn has_accessibility_permission_returns_bool() {
+        let _ = has_accessibility_permission();
+    }
+
+    #[test]
+    fn get_microphone_auth_status_in_valid_range() {
+        let s = get_microphone_auth_status();
+        assert!((0..=3).contains(&s), "auth status out of range: {}", s);
+    }
+
+    #[test]
+    fn has_microphone_permission_matches_status() {
+        assert_eq!(has_microphone_permission(), get_microphone_auth_status() == 3);
+    }
+
+    #[test]
+    fn any_permission_missing_returns_bool() {
+        let _ = any_permission_missing();
+    }
+
+    #[test]
+    fn cfstr_creates_releasable_string() {
+        let p = cfstr("hello");
+        assert!(!p.is_null());
+        unsafe {
+            core_foundation::base::CFRelease(p);
+        }
+    }
+
+    #[test]
+    fn get_focused_element_frame_does_not_panic() {
+        // Returns None in a headless test (no focused UI element); must not panic.
+        let _ = get_focused_element_frame();
+    }
+
+    // ========================================================================
+    // home_dir (the $HOME fallback that fixed the spurious "model not found")
+    // ========================================================================
+
+    #[test]
+    fn home_dir_uses_home_env_when_set() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/tmp/haalp_home_test");
+        assert_eq!(home_dir(), Some(std::ffi::OsString::from("/tmp/haalp_home_test")));
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn home_dir_falls_back_when_home_unset() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::remove_var("HOME");
+        // With $HOME unset, NSHomeDirectory() must still yield a real home path.
+        let h = home_dir();
+        assert!(h.is_some(), "home_dir should fall back to NSHomeDirectory()");
+        assert!(!h.unwrap().is_empty());
+        if let Some(v) = orig {
+            std::env::set_var("HOME", v);
+        }
+    }
+
+    // ========================================================================
+    // Extracted pure decision helpers
+    // ========================================================================
+
+    #[test]
+    fn config_path_builds_under_config_haalp() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/tmp/haalp_cfg_test");
+        assert_eq!(config_dir(), Some(std::path::PathBuf::from("/tmp/haalp_cfg_test/.config/haalp")));
+        assert_eq!(
+            config_path("language"),
+            Some(std::path::PathBuf::from("/tmp/haalp_cfg_test/.config/haalp/language"))
+        );
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn whisper_language_maps_modes() {
+        assert_eq!(whisper_language(0), Some("en"));
+        assert_eq!(whisper_language(1), Some("es"));
+        assert_eq!(whisper_language(2), None);
+        assert_eq!(whisper_language(7), Some("en")); // unknown → English
+    }
+
+    #[test]
+    fn build_initial_prompt_joins_keywords() {
+        assert_eq!(build_initial_prompt(&[]), "");
+        assert_eq!(build_initial_prompt(&["Anthropic".to_string()]), "Anthropic");
+        assert_eq!(
+            build_initial_prompt(&["Claude".to_string(), "Kubernetes".to_string()]),
+            "Claude, Kubernetes"
+        );
+    }
+
+    #[test]
+    fn title_indicates_done_detects_bell() {
+        assert!(title_indicates_done("🔔 Claude"));
+        assert!(!title_indicates_done("Claude"));
+        assert!(!title_indicates_done(""));
+    }
+
+    #[test]
+    fn mic_gate_maps_status() {
+        assert_eq!(mic_gate(0), MicGate::Request);
+        assert_eq!(mic_gate(1), MicGate::Denied);
+        assert_eq!(mic_gate(2), MicGate::Denied);
+        assert_eq!(mic_gate(3), MicGate::Proceed);
+    }
+
+    #[test]
+    fn next_language_mode_toggles_bilingual() {
+        assert_eq!(next_language_mode(0), 2);
+        assert_eq!(next_language_mode(1), 2);
+        assert_eq!(next_language_mode(2), 0);
+    }
+
+    #[test]
+    fn status_icon_reflects_recording() {
+        assert_eq!(status_icon(true), "🔴");
+        assert_eq!(status_icon(false), "🟠");
+    }
+
+    #[test]
+    fn onboarding_step_navigation() {
+        assert_eq!(prev_onboarding_step(0), None);
+        assert_eq!(prev_onboarding_step(1), Some(0));
+        assert_eq!(prev_onboarding_step(3), Some(2));
+        assert_eq!(next_onboarding_step(0), Some(1));
+        assert_eq!(next_onboarding_step(2), Some(3));
+        assert_eq!(next_onboarding_step(3), None);
+    }
+
+    #[test]
+    fn should_press_return_logic() {
+        assert!(should_press_return(true, false));
+        assert!(!should_press_return(true, true));
+        assert!(!should_press_return(false, false));
+        assert!(!should_press_return(false, true));
+    }
+
+    #[test]
+    fn flag_set_checks_bits() {
+        assert!(flag_set(FN_KEY_FLAG, FN_KEY_FLAG));
+        assert!(!flag_set(0, FN_KEY_FLAG));
+        assert!(flag_set(FN_KEY_FLAG | SHIFT_KEY_FLAG, SHIFT_KEY_FLAG));
+    }
+
+    #[test]
+    fn key_pressed_from_flags_respects_use_fn() {
+        assert!(key_pressed_from_flags(FN_KEY_FLAG, true));
+        assert!(!key_pressed_from_flags(OPTION_KEY_FLAG, true));
+        assert!(key_pressed_from_flags(OPTION_KEY_FLAG, false));
+        assert!(!key_pressed_from_flags(FN_KEY_FLAG, false));
+    }
+
+    #[test]
+    fn should_engage_brake_requires_recording_and_shift() {
+        assert!(should_engage_brake(true, true));
+        assert!(!should_engage_brake(false, true)); // not recording
+        assert!(!should_engage_brake(true, false)); // no shift
+        assert!(!should_engage_brake(false, false));
+    }
+
+    #[test]
+    fn recording_transition_table() {
+        assert_eq!(recording_transition(true, false), RecordingTransition::Start);
+        assert_eq!(recording_transition(false, true), RecordingTransition::Stop);
+        assert_eq!(recording_transition(true, true), RecordingTransition::None);
+        assert_eq!(recording_transition(false, false), RecordingTransition::None);
+    }
+
+    #[test]
+    fn transcribe_local_with_real_model_handles_silence() {
+        // Integration: only runs if the real ~1.5 GB model is installed (loading
+        // is slow and memory-heavy, so it's gated on the model existing). Feeds
+        // silence through the full pipeline and asserts it doesn't panic.
+        let Some(model) = get_model_path() else { return };
+        let ctx = match load_whisper_model(&model) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let silence = vec![0.0_f32; 8000]; // 0.5 s @ 16 kHz
+        let _ = transcribe_local(&ctx, &silence, 16000, &[]);
     }
 }
