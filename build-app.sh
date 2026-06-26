@@ -36,7 +36,11 @@ EOF
         -days 3650 -nodes -config "$TMP/cert.conf"
     openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
         -out "$TMP/cert.p12" -passout pass:haalp
-    security import "$TMP/cert.p12" -k "$KEYCHAIN" -P "haalp" -T /usr/bin/codesign -A
+    # Scope key access to codesign only (-T). Do NOT add -A: it would let ANY
+    # app use this signing key without warning, so local malware could sign code
+    # as this identity and inherit HALp's TCC grants (Input Monitoring,
+    # Accessibility, Mic, Full Disk Access).
+    security import "$TMP/cert.p12" -k "$KEYCHAIN" -P "haalp" -T /usr/bin/codesign
     rm -rf "$TMP"
     echo "Certificate created (stable; reused on future builds)."
 fi
