@@ -477,7 +477,7 @@ fn show_notification(msg: &str) {
 
 const WATCHER_IDLE_TIMEOUT_MS: u64 = 2000;
 const WATCHER_MIN_ACTIVITY_MS: u64 = 1000;
-const WATCHER_COOLDOWN_MS: u64 = 30_000;
+const WATCHER_COOLDOWN_MS: u64 = 12_000;
 /// The AI desktop apps the watcher can monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AiApp {
