@@ -519,7 +519,7 @@ impl AiApp {
 static WATCHER_APP_CLAUDE: AtomicBool = AtomicBool::new(true);
 static WATCHER_APP_CHATGPT: AtomicBool = AtomicBool::new(true);
 static WATCHER_SRC_NOTIFDB: AtomicBool = AtomicBool::new(true);
-static WATCHER_SRC_NETWORK: AtomicBool = AtomicBool::new(true);
+static WATCHER_SRC_NETWORK: AtomicBool = AtomicBool::new(false); // heuristic/noisy — opt-in
 static WATCHER_SRC_AX: AtomicBool = AtomicBool::new(true);
 static WATCHER_SRC_BROWSER: AtomicBool = AtomicBool::new(true);
 static WATCHER_SRC_TITLE: AtomicBool = AtomicBool::new(true);
@@ -730,9 +730,14 @@ fn badge_is_completion(prev: i64, current: i64) -> bool {
     current > prev && current > 0
 }
 
-/// A network stream ending (was streaming, now idle) signals a completion.
-fn network_stream_ended(was_streaming: bool, now_streaming: bool) -> bool {
-    was_streaming && !now_streaming
+/// Consecutive sampling ticks an app must stream before a drop to idle counts
+/// as a completed response — long enough to rule out brief background bursts.
+const NET_MIN_STREAM_TICKS: u32 = 3;
+
+/// A completion is a transition to idle after a *sustained* stream (avoids
+/// false positives from background telemetry/sync blips).
+fn network_completion(streak: u32, now_streaming: bool) -> bool {
+    !now_streaming && streak >= NET_MIN_STREAM_TICKS
 }
 
 /// Whether a per-app notification cooldown is still active at `now`.
@@ -892,9 +897,9 @@ impl CompletionDetector for TitleBellDetector {
                 }
                 st.last_title = current;
             }
-            if st.idle.check_idle() {
-                signals.push(DoneSignal { app, source: "title-idle" });
-            }
+            // The "title went idle" heuristic was too noisy (false completions
+            // from ordinary title churn); only the explicit 🔔 bell fires now.
+            let _ = st.idle.check_idle();
         }
         signals
     }
@@ -957,12 +962,12 @@ fn app_bytes(sample: &[(String, u64)], app: AiApp) -> u64 {
 /// Detector: an app streaming bytes from its API and then going idle marks the
 /// end of a response. Content-blind (byte counts only); needs no permission.
 struct NetworkIdleDetector {
-    streaming: std::collections::HashMap<AiApp, bool>,
+    streak: std::collections::HashMap<AiApp, u32>,
 }
 
 impl NetworkIdleDetector {
     fn new() -> Self {
-        Self { streaming: std::collections::HashMap::new() }
+        Self { streak: std::collections::HashMap::new() }
     }
 }
 
@@ -972,7 +977,7 @@ impl CompletionDetector for NetworkIdleDetector {
     }
 
     fn reset(&mut self) {
-        self.streaming.clear();
+        self.streak.clear();
     }
 
     fn poll(&mut self) -> Vec<DoneSignal> {
@@ -995,15 +1000,16 @@ impl CompletionDetector for NetworkIdleDetector {
         let (first, last) = (&samples[0], &samples[samples.len() - 1]);
         for app in AiApp::ALL {
             if !is_ai_app_running(app) {
-                self.streaming.remove(&app);
+                self.streak.remove(&app);
                 continue;
             }
             let rate = app_bytes(last, app).saturating_sub(app_bytes(first, app));
             let now_streaming = rate >= NET_STREAM_THRESHOLD;
-            let was = self.streaming.insert(app, now_streaming).unwrap_or(false);
-            if network_stream_ended(was, now_streaming) {
+            let streak = self.streak.entry(app).or_insert(0);
+            if network_completion(*streak, now_streaming) {
                 signals.push(DoneSignal { app, source: "network-idle" });
             }
+            *streak = if now_streaming { streak.saturating_add(1) } else { 0 };
         }
         signals
     }
@@ -2244,6 +2250,16 @@ fn stop_recording(state: &Arc<AppState>) {
     }
 
     let sample_rate = state.sample_rate.load(Ordering::SeqCst);
+    // Diagnostic: peak amplitude tells silence (mic) apart from a transcription
+    // miss. ~0.000 = the mic captured silence; >0.05 = real audio was recorded.
+    let peak = audio.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    log_error(&format!(
+        "Recording captured: {} samples @ {} Hz, peak {:.4} (~{:.1}s)",
+        audio.len(),
+        sample_rate,
+        peak,
+        audio.len() as f32 / sample_rate.max(1) as f32
+    ));
     let keywords = state.keywords.clone();
     let whisper_ctx = Arc::clone(&state.whisper_ctx);
 
@@ -2920,8 +2936,9 @@ fn main() {
     if read_config_file("watcher_src_notifdb").map_or(false, |v| v == "0") {
         WATCHER_SRC_NOTIFDB.store(false, Ordering::SeqCst);
     }
-    if read_config_file("watcher_src_network").map_or(false, |v| v == "0") {
-        WATCHER_SRC_NETWORK.store(false, Ordering::SeqCst);
+    // Network detector defaults OFF (heuristic, noisier); enable with "1".
+    if read_config_file("watcher_src_network").map_or(false, |v| v == "1") {
+        WATCHER_SRC_NETWORK.store(true, Ordering::SeqCst);
     }
     if read_config_file("watcher_src_ax").map_or(false, |v| v == "0") {
         WATCHER_SRC_AX.store(false, Ordering::SeqCst);
@@ -3758,11 +3775,13 @@ mod tests {
     }
 
     #[test]
-    fn network_stream_ended_logic() {
-        assert!(network_stream_ended(true, false));
-        assert!(!network_stream_ended(false, false));
-        assert!(!network_stream_ended(true, true));
-        assert!(!network_stream_ended(false, true));
+    fn network_completion_logic() {
+        // Fires only after a sustained stream goes idle.
+        assert!(network_completion(NET_MIN_STREAM_TICKS, false));
+        assert!(network_completion(NET_MIN_STREAM_TICKS + 5, false));
+        assert!(!network_completion(NET_MIN_STREAM_TICKS - 1, false)); // too brief
+        assert!(!network_completion(NET_MIN_STREAM_TICKS, true)); // still streaming
+        assert!(!network_completion(0, false));
     }
 
     #[test]
