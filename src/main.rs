@@ -1021,6 +1021,7 @@ impl CompletionDetector for NetworkIdleDetector {
 extern "C" {
     fn CFArrayGetCount(array: *const c_void) -> isize;
     fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+    static kCFBooleanTrue: *const c_void;
 }
 
 /// The frontmost app mapped to an AiApp (None if it isn't one).
@@ -1088,41 +1089,74 @@ fn ax_children(elem: *const c_void) -> Vec<*const c_void> {
 
 /// Depth- and budget-limited search for a "stop" button — present while the
 /// app is streaming a response, absent (back to "send") when it's done.
-fn ax_find_stop_button(elem: *const c_void, depth: u32, budget: &mut u32) -> bool {
-    if depth == 0 || *budget == 0 {
-        return false;
+/// Per-node child cap: a long list (sidebar, transcript) would otherwise consume
+/// the whole walk budget before reaching the composer's Send/Stop button.
+const AX_MAX_CHILDREN: usize = 30;
+
+/// Collect labels of all AXButtons in an element's subtree (depth/budget
+/// limited so a large Electron tree stays cheap to walk at 1 Hz).
+fn ax_collect_buttons(
+    elem: *const c_void,
+    depth: u32,
+    budget: &mut u32,
+    deadline: std::time::Instant,
+    out: &mut Vec<String>,
+) {
+    if depth == 0 || *budget == 0 || std::time::Instant::now() >= deadline {
+        return;
     }
     *budget -= 1;
-    if ax_string(elem, "AXRole").as_deref() == Some("AXButton") {
-        let label = ax_string(elem, "AXTitle")
-            .or_else(|| ax_string(elem, "AXDescription"))
-            .unwrap_or_default()
-            .to_lowercase();
-        if label.contains("stop") {
-            return true;
-        }
+    let role = ax_string(elem, "AXRole").unwrap_or_default();
+    let label = ax_string(elem, "AXTitle")
+        .or_else(|| ax_string(elem, "AXDescription"))
+        .or_else(|| ax_string(elem, "AXHelp"))
+        .or_else(|| ax_string(elem, "AXValue"))
+        .unwrap_or_default();
+    if !label.trim().is_empty() {
+        let r = role.strip_prefix("AX").unwrap_or(&role);
+        let l: String = label.trim().chars().take(40).collect();
+        out.push(format!("{}:{}", r, l));
     }
-    let mut found = false;
-    for child in ax_children(elem) {
-        if !found {
-            found = ax_find_stop_button(child, depth - 1, budget);
+    for (i, child) in ax_children(elem).into_iter().enumerate() {
+        if i < AX_MAX_CHILDREN {
+            ax_collect_buttons(child, depth - 1, budget, deadline, out);
         }
         unsafe { core_foundation::base::CFRelease(child) };
     }
-    found
 }
 
-/// Whether an app's UI currently shows a stop button (i.e. is generating).
-fn ax_app_has_stop_button(pid: i32) -> bool {
+/// Button labels in an app's UI. A breadth-capped, time/node-bounded full walk:
+/// the cap keeps a huge Electron tree (big sidebar, long transcript) from
+/// stalling us before we reach the composer's Send/Stop button.
+fn ax_button_labels(pid: i32) -> Vec<String> {
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
-        return false;
+        return Vec::new();
     }
-    // Bounded so traversing a large (Electron) tree stays cheap at 1 Hz.
-    let mut budget: u32 = 500;
-    let found = ax_find_stop_button(app, 14, &mut budget);
+    unsafe { AXUIElementSetMessagingTimeout(app, 0.3) };
+    // Electron/Chromium apps (e.g. Claude) only expose their web-content AX tree
+    // when an assistive client asks. Set these so the buttons appear at all.
+    unsafe {
+        let a1 = cfstr("AXManualAccessibility");
+        AXUIElementSetAttributeValue(app, a1, kCFBooleanTrue);
+        core_foundation::base::CFRelease(a1);
+        let a2 = cfstr("AXEnhancedUserInterface");
+        AXUIElementSetAttributeValue(app, a2, kCFBooleanTrue);
+        core_foundation::base::CFRelease(a2);
+    }
+    let mut out = Vec::new();
+    let mut budget: u32 = 1000;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    ax_collect_buttons(app, 18, &mut budget, deadline, &mut out);
     unsafe { core_foundation::base::CFRelease(app) };
-    found
+    out
+}
+
+/// Whether the app currently shows a "stop" button (i.e. is generating).
+fn ax_app_has_stop_button(pid: i32) -> bool {
+    ax_button_labels(pid)
+        .iter()
+        .any(|l| l.to_lowercase().contains("stop"))
 }
 
 /// Detector: watch the frontmost AI app's composer Send/Stop control; a
@@ -1161,7 +1195,9 @@ impl CompletionDetector for AxButtonDetector {
             Some(p) => p,
             None => return signals,
         };
-        let now_generating = ax_app_has_stop_button(pid);
+        let now_generating = ax_button_labels(pid)
+            .iter()
+            .any(|l| l.to_lowercase().contains("stop"));
         let was = self.generating.insert(app, now_generating).unwrap_or(false);
         if was && !now_generating {
             signals.push(DoneSignal { app, source: "ax-button" });
@@ -1241,6 +1277,11 @@ fn start_watcher_thread() {
             log_error("AI Watcher: Full Disk Access granted — notification detector active");
         } else {
             log_error("AI Watcher: no Full Disk Access — notification detector idle (grant via AI Watcher menu or System Settings > Privacy > Full Disk Access)");
+        }
+        if has_accessibility_permission() {
+            log_error("AI Watcher: Accessibility granted — Send/Stop detector active");
+        } else {
+            log_error("AI Watcher: no Accessibility — Send/Stop detector idle (grant in System Settings > Privacy & Security > Accessibility)");
         }
         let mut detectors: Vec<Box<dyn CompletionDetector>> = vec![
             Box::new(NotificationDbDetector::new()),
@@ -1435,6 +1476,12 @@ extern "C" {}
 extern "C" {
     fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout: f32) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
         attribute: *const c_void,
