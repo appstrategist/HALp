@@ -46,14 +46,24 @@ HALp watches Claude Desktop and ChatGPT with several complementary, content-blin
 
 Each detector can be toggled individually in the menu.
 
+## Download
+
+The easiest way to install HALp:
+
+1. Download the latest **`HALp-<version>.dmg`** from the [Releases page](https://github.com/appstrategist/haalp/releases).
+2. Open the DMG and drag **HALp** into **Applications**.
+3. Launch HALp. On first run it downloads the speech model (~1.5 GB, one time, with a progress bar), then walks you through granting permissions.
+
+Release builds are signed with an Apple Developer ID and notarized, so they open without Gatekeeper warnings and keep their permissions across updates. (Maintainers: see [RELEASE.md](RELEASE.md) for how releases are built.)
+
 ## Requirements
 
 - macOS 11+ (Apple Silicon recommended for best performance)
-- [Rust toolchain](https://rustup.rs/)
-- [CMake](https://cmake.org/) (`brew install cmake`)
-- ~1.5 GB disk space for the Whisper model
+- ~1.5 GB disk space for the speech model (downloaded automatically on first launch)
 
-## Install
+Building from source additionally needs the [Rust toolchain](https://rustup.rs/) and [CMake](https://cmake.org/) (`brew install cmake`).
+
+## Build from source
 
 ### 1. Clone the repo
 
@@ -62,7 +72,15 @@ git clone https://github.com/appstrategist/haalp.git
 cd haalp
 ```
 
-### 2. Download the Whisper model
+### 2. Build and install
+
+```bash
+bash build-app.sh
+```
+
+This builds the binary with Metal GPU acceleration, signs it with a stable self-signed certificate, and installs to `/Applications/HALp.app`.
+
+The Whisper model is **not** needed to build — HALp downloads it automatically on first launch. To pre-seed it (or if the in-app download ever fails), fetch it manually:
 
 ```bash
 mkdir -p ~/.config/haalp/models
@@ -70,29 +88,13 @@ curl -L -o ~/.config/haalp/models/ggml-large-v3-turbo.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
 ```
 
-This is ~1.5 GB and only needs to be downloaded once.
-
-### 3. Build and install
-
-```bash
-bash build-app.sh
-```
-
-This builds the binary with Metal GPU acceleration, signs it with a developer certificate, and installs to `/Applications/HALp.app`.
-
-To build a `.pkg` installer for distribution instead:
-
-```bash
-bash build-pkg.sh
-```
-
-### 4. Launch
+### 3. Launch
 
 ```bash
 open /Applications/HALp.app
 ```
 
-### 5. Grant permissions
+### 4. Grant permissions
 
 On first launch (or any launch where a permission is missing), HALp shows an **onboarding wizard** that walks you through each required permission with buttons that trigger the native OS permission dialogs directly.
 

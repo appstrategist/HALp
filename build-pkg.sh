@@ -1,6 +1,9 @@
 #!/bin/bash
-# Produces HALp.pkg — a double-click installer for end users.
-# No Terminal required: user opens the .pkg, clicks through the wizard, done.
+# Produces HALp.pkg — an UNSIGNED, un-notarized local installer.
+# Fine for installing on your own machine without Terminal, but NOT for public
+# distribution: an unsigned .pkg is blocked by Gatekeeper on other people's Macs.
+# For distribution, push a version tag and ship the notarized DMG instead —
+# see RELEASE.md.
 set -e
 
 VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
@@ -32,8 +35,6 @@ pkgbuild \
 rm -rf pkg-scripts
 
 echo ""
-echo "Created: $PKG_NAME"
-echo "Distribute this file. Users double-click to install — no Terminal needed."
-echo ""
-echo "Note: Sign with Apple Developer ID for automatic Gatekeeper approval."
-echo "Notarize with: xcrun notarytool submit $PKG_NAME --apple-id ... --team-id T5QHFAG425 --password ..."
+echo "Created: $PKG_NAME (unsigned — for local installs only)"
+echo "For public distribution, ship the notarized DMG from a tagged release instead."
+echo "See RELEASE.md."

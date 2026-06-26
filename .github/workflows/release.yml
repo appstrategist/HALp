@@ -1,5 +1,18 @@
 name: Release
 
+# Builds a universal HALp.app, signs it with a Developer ID, notarizes it with
+# Apple, and attaches a notarized DMG to a GitHub Release.
+#
+# Requires these repository secrets (see RELEASE.md for how to create them):
+#   BUILD_CERTIFICATE_BASE64  base64 of your "Developer ID Application" .p12
+#   P12_PASSWORD              password you set when exporting that .p12
+#   KEYCHAIN_PASSWORD         any random string (for the throwaway CI keychain)
+#   AC_API_KEY_ID            App Store Connect API key ID  (notarization)
+#   AC_API_ISSUER_ID         App Store Connect API issuer ID
+#   AC_API_KEY_BASE64        base64 of the App Store Connect API .p8 key
+#
+# Cut a release by pushing a tag:  git tag v0.5.1 && git push origin v0.5.1
+
 on:
   push:
     tags:
@@ -11,46 +24,126 @@ permissions:
 jobs:
   build:
     runs-on: macos-14
+    env:
+      APP_NAME: HALp
+      BUNDLE_ID: com.haalp
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Install Rust (universal targets)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Build arm64
-        run: cargo build --release --target aarch64-apple-darwin
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build x64
-        run: cargo build --release --target x86_64-apple-darwin
-
-      - name: Create app bundles
+      - name: Build arm64 + x64
         run: |
-          for arch in aarch64 x86_64; do
-            if [ "$arch" = "aarch64" ]; then
-              name="arm64"
-            else
-              name="x64"
-            fi
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
 
-            BUNDLE_DIR="FnKey-$name.app"
-            rm -rf "$BUNDLE_DIR"
-            mkdir -p "$BUNDLE_DIR/Contents/MacOS"
-            mkdir -p "$BUNDLE_DIR/Contents/Resources"
+      - name: Assemble universal app bundle
+        run: |
+          set -euo pipefail
+          APP="$APP_NAME.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create \
+            target/aarch64-apple-darwin/release/haalp \
+            target/x86_64-apple-darwin/release/haalp \
+            -output "$APP/Contents/MacOS/haalp"
+          cp Info.plist "$APP/Contents/"
+          cp AppIcon.icns "$APP/Contents/Resources/"
+          if [ -d sounds ]; then
+            mkdir -p "$APP/Contents/Resources/sounds"
+            cp sounds/*.wav "$APP/Contents/Resources/sounds/"
+          fi
+          lipo -info "$APP/Contents/MacOS/haalp"
 
-            cp target/$arch-apple-darwin/release/fnkey "$BUNDLE_DIR/Contents/MacOS/"
-            cp Info.plist "$BUNDLE_DIR/Contents/"
+      - name: Import Developer ID certificate
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CERT="$RUNNER_TEMP/cert.p12"
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          echo "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERT"
 
-            codesign --force --deep --sign - "$BUNDLE_DIR"
-            zip -r "FnKey-$name.zip" "$BUNDLE_DIR"
-          done
+          # Throwaway keychain that lives only for this job.
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 
-      - name: Create Release
+          # Scope the key to codesign (-T) and authorize it non-interactively via
+          # the partition list — no blanket -A, matching build-app.sh's posture.
+          security import "$CERT" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | sed 's/"//g')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' identity found in the imported certificate."
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "Signing identity: $IDENTITY"
+
+      - name: Sign, notarize, staple, and package
+        env:
+          AC_API_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
+          AC_API_ISSUER_ID: ${{ secrets.AC_API_ISSUER_ID }}
+          AC_API_KEY_BASE64: ${{ secrets.AC_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          APP="$APP_NAME.app"
+          VERSION="${GITHUB_REF_NAME#v}"
+          DMG="$APP_NAME-$VERSION.dmg"
+          echo "DMG_NAME=$DMG" >> "$GITHUB_ENV"
+
+          # 1. Sign with hardened runtime (--options runtime) + secure timestamp.
+          #    Both are mandatory for notarization.
+          codesign --force --options runtime --timestamp \
+            --entitlements entitlements.plist \
+            --identifier "$BUNDLE_ID" \
+            --sign "$SIGN_IDENTITY" "$APP"
+          codesign --verify --strict --verbose=2 "$APP"
+
+          # 2. Notarize the app and staple the ticket into the bundle so first
+          #    launch works even offline.
+          KEY="$RUNNER_TEMP/ac.p8"
+          echo "$AC_API_KEY_BASE64" | base64 --decode > "$KEY"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/app.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/app.zip" \
+            --key "$KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
+          xcrun stapler staple "$APP"
+
+          # 3. Build a DMG from the stapled app, then sign + notarize + staple it
+          #    too so the downloaded disk image clears Gatekeeper directly.
+          STAGING="$RUNNER_TEMP/dmg"
+          rm -rf "$STAGING"; mkdir -p "$STAGING"
+          cp -R "$APP" "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" \
+            -ov -format UDZO "$DMG"
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --key "$KEY" --key-id "$AC_API_KEY_ID" --issuer "$AC_API_ISSUER_ID" --wait
+          xcrun stapler staple "$DMG"
+
+          # 4. Report the verdict an end user's Mac will reach.
+          spctl -a -t open --context context:primary-signature -vv "$DMG" \
+            || echo "::warning::spctl assessment inconclusive (check manually)"
+
+      - name: Upload DMG to release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            FnKey-arm64.zip
-            FnKey-x64.zip
+          files: ${{ env.DMG_NAME }}
           generate_release_notes: true
