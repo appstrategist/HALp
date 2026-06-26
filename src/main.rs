@@ -2430,8 +2430,8 @@ fn stop_recording(state: &Arc<AppState>) {
                 }
             }
             None => {
-                show_notification("Transcription returned empty result");
-                log_error("Whisper transcription returned no text");
+                // Empty transcription (silence, too short, or unclear speech) is a
+                // normal no-op, not an error — silently ignore it.
             }
         }
     });
