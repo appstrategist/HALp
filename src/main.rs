@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::c_void;
+use std::io::Read;
 use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1440,10 +1441,18 @@ fn start_watcher_thread() {
 // Whisper model loading
 // ============================================================================
 
+/// URL of the Whisper model HALp downloads on first run (~1.5 GB).
+const MODEL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
+
+/// Where the model file belongs, whether or not it exists yet.
+fn model_target_path() -> Option<std::path::PathBuf> {
+    home_dir()
+        .map(|h| std::path::Path::new(&h).join(".config/haalp/models/ggml-large-v3-turbo.bin"))
+}
+
 fn get_model_path() -> Option<std::path::PathBuf> {
-    let home = home_dir()?;
-    let path = std::path::Path::new(&home)
-        .join(".config/haalp/models/ggml-large-v3-turbo.bin");
+    let path = model_target_path()?;
     if path.exists() {
         Some(path)
     } else {
@@ -1464,6 +1473,246 @@ fn load_whisper_model(path: &std::path::Path) -> Result<WhisperContext, String> 
         path.to_str().ok_or("Invalid model path")?,
         params,
     ).map_err(|e| format!("Failed to load whisper model: {}", e))
+}
+
+// ============================================================================
+// First-run model download
+// ============================================================================
+
+/// Shared state between the download worker thread and the UI pump loop.
+struct DlProgress {
+    downloaded: u64,
+    total: u64, // 0 = unknown (server didn't report Content-Length)
+    done: bool,
+    error: Option<String>,
+}
+
+fn human_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{:.0} MB", mb)
+    }
+}
+
+/// Best-effort total size via an HTTP HEAD (follows redirects). Returns 0 if the
+/// server doesn't report it — the UI then shows an indeterminate bar.
+fn fetch_content_length() -> u64 {
+    let Ok(output) = std::process::Command::new("curl")
+        .args(["-sIL", "--retry", "2", MODEL_URL])
+        .output()
+    else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut last = 0u64;
+    for line in text.lines() {
+        let line = line.trim().to_ascii_lowercase();
+        if let Some(rest) = line.strip_prefix("content-length:") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                last = n; // after redirects, the final hop's value wins
+            }
+        }
+    }
+    last
+}
+
+/// Download the model with `curl` into a `.part` file, then atomically rename it
+/// into place. Progress is reported by polling the partial file's size. Runs on a
+/// worker thread; `download_model_with_ui` reads `prog` to drive the bar.
+fn download_worker(dest: std::path::PathBuf, prog: Arc<Mutex<DlProgress>>) {
+    let result = (|| -> Result<(), String> {
+        let part = dest.with_extension("part");
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create the model folder: {e}"))?;
+        }
+        let _ = std::fs::remove_file(&part); // discard any stale partial
+
+        let total = fetch_content_length();
+        prog.lock().unwrap().total = total;
+
+        let mut child = std::process::Command::new("curl")
+            .args(["-L", "--fail", "--retry", "3", "--retry-delay", "2", "-s", "-S", "-o"])
+            .arg(&part)
+            .arg(MODEL_URL)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start curl: {e}"))?;
+
+        loop {
+            match child.try_wait().map_err(|e| format!("Download error: {e}"))? {
+                Some(status) => {
+                    if !status.success() {
+                        let mut err = String::new();
+                        if let Some(mut s) = child.stderr.take() {
+                            let _ = s.read_to_string(&mut err);
+                        }
+                        let _ = std::fs::remove_file(&part);
+                        return Err(if err.trim().is_empty() {
+                            format!("Download failed (curl exit {:?}).", status.code())
+                        } else {
+                            format!("Download failed: {}", err.trim())
+                        });
+                    }
+                    break;
+                }
+                None => {
+                    if let Ok(md) = std::fs::metadata(&part) {
+                        prog.lock().unwrap().downloaded = md.len();
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+
+        let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if total > 0 && size != total {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "Incomplete download ({} of {}). Check your connection and relaunch HALp.",
+                human_size(size),
+                human_size(total)
+            ));
+        }
+        prog.lock().unwrap().downloaded = size;
+        std::fs::rename(&part, &dest)
+            .map_err(|e| format!("Could not save the model file: {e}"))?;
+        Ok(())
+    })();
+
+    let mut p = prog.lock().unwrap();
+    match result {
+        Ok(()) => p.done = true,
+        Err(e) => p.error = Some(e),
+    }
+}
+
+/// Show a small progress window and download the model on first run. The app's
+/// main run loop hasn't started yet, so we drive a manual event pump here while a
+/// worker thread does the transfer. Returns when it finishes or fails.
+unsafe fn download_model_with_ui(dest: &std::path::Path) -> Result<(), String> {
+    use cocoa::foundation::{NSPoint, NSRect, NSSize};
+
+    let _pool = NSAutoreleasePool::new(nil);
+    let app = NSApp();
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
+
+    let width = 460.0_f64;
+    let height = 172.0_f64;
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+    // NSWindowStyleMaskTitled only (1) — no close/minimize, so it can't be dismissed.
+    let window: id = msg_send![class!(NSWindow), alloc];
+    let window: id =
+        msg_send![window, initWithContentRect:frame styleMask:1_u64 backing:2_u64 defer:0_i8];
+    let _: () = msg_send![window, setTitle: NSString::alloc(nil).init_str("HALp")];
+    let _: () = msg_send![window, center];
+    let _: () = msg_send![window, setLevel: 0_i64];
+    let content: id = msg_send![window, contentView];
+
+    let title = make_centered_label("Setting up HALp", 0.0, height - 48.0, width, 24.0, 16.0, true);
+    let _: () = msg_send![content, addSubview: title];
+
+    let status = make_centered_label(
+        "Downloading the speech model.\nThis one-time download is about 1.5 GB.",
+        20.0,
+        height - 96.0,
+        width - 40.0,
+        36.0,
+        12.0,
+        false,
+    );
+    let status_cell: id = msg_send![status, cell];
+    let _: () = msg_send![status_cell, setWraps: true];
+    let secondary: id = msg_send![class!(NSColor), secondaryLabelColor];
+    let _: () = msg_send![status, setTextColor: secondary];
+    let _: () = msg_send![content, addSubview: status];
+
+    let bar_frame = NSRect::new(NSPoint::new(30.0, 48.0), NSSize::new(width - 60.0, 18.0));
+    let bar: id = msg_send![class!(NSProgressIndicator), alloc];
+    let bar: id = msg_send![bar, initWithFrame: bar_frame];
+    let _: () = msg_send![bar, setStyle: 0_u64]; // NSProgressIndicatorStyleBar
+    let _: () = msg_send![bar, setIndeterminate: true];
+    let _: () = msg_send![bar, startAnimation: nil];
+    let _: () = msg_send![content, addSubview: bar];
+
+    let pct = make_centered_label("Starting\u{2026}", 0.0, 16.0, width, 20.0, 12.0, false);
+    let _: () = msg_send![pct, setTextColor: secondary];
+    let _: () = msg_send![content, addSubview: pct];
+
+    let _: () = msg_send![window, makeKeyAndOrderFront: nil];
+    let _: () = msg_send![app, activateIgnoringOtherApps: true];
+
+    let prog = Arc::new(Mutex::new(DlProgress {
+        downloaded: 0,
+        total: 0,
+        done: false,
+        error: None,
+    }));
+    let worker = {
+        let prog = Arc::clone(&prog);
+        let dest = dest.to_path_buf();
+        thread::spawn(move || download_worker(dest, prog))
+    };
+
+    let mode = NSString::alloc(nil).init_str("kCFRunLoopDefaultMode");
+    let result;
+    let mut determinate = false;
+    loop {
+        let inner = NSAutoreleasePool::new(nil);
+
+        let until: id = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.08_f64];
+        let event: id =
+            msg_send![app, nextEventMatchingMask: u64::MAX untilDate: until inMode: mode dequeue: true];
+        if event != nil {
+            let _: () = msg_send![app, sendEvent: event];
+        }
+
+        let (downloaded, total, done, error) = {
+            let p = prog.lock().unwrap();
+            (p.downloaded, p.total, p.done, p.error.clone())
+        };
+
+        if total > 0 {
+            if !determinate {
+                let _: () = msg_send![bar, setIndeterminate: false];
+                let _: () = msg_send![bar, setMinValue: 0.0_f64];
+                let _: () = msg_send![bar, setMaxValue: 1.0_f64];
+                determinate = true;
+            }
+            let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+            let _: () = msg_send![bar, setDoubleValue: frac];
+            let text = format!(
+                "{} of {} ({:.0}%)",
+                human_size(downloaded),
+                human_size(total),
+                frac * 100.0
+            );
+            let _: () = msg_send![pct, setStringValue: NSString::alloc(nil).init_str(&text)];
+        } else if downloaded > 0 {
+            let text = format!("{} downloaded\u{2026}", human_size(downloaded));
+            let _: () = msg_send![pct, setStringValue: NSString::alloc(nil).init_str(&text)];
+        }
+
+        let _: () = msg_send![window, displayIfNeeded];
+
+        if done {
+            result = Ok(());
+        } else if let Some(e) = error {
+            result = Err(e);
+        } else {
+            let _: () = msg_send![inner, drain];
+            continue;
+        }
+        let _: () = msg_send![inner, drain];
+        break;
+    }
+
+    let _ = worker.join();
+    let _: () = msg_send![window, orderOut: nil];
+    let _: () = msg_send![window, close];
+    result
 }
 
 // ============================================================================
@@ -3043,17 +3292,35 @@ fn main() {
 
     let model_path = match get_model_path() {
         Some(p) => p,
-        None => {
-            show_alert(
-                "Whisper model not found",
-                "Please download the model file:\n\n\
-                 mkdir -p ~/.config/haalp/models\n\
-                 curl -L -o ~/.config/haalp/models/ggml-large-v3-turbo.bin \\\n\
-                   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin\n\n\
-                 The model is approximately 1.5 GB."
-            );
-            std::process::exit(1);
-        }
+        None => match model_target_path() {
+            Some(dest) => {
+                log_error("Whisper model missing — starting first-run download");
+                match unsafe { download_model_with_ui(&dest) } {
+                    Ok(()) => {
+                        log_error("Model download complete");
+                        dest
+                    }
+                    Err(e) => {
+                        show_alert(
+                            "Couldn't download the speech model",
+                            &format!(
+                                "{e}\n\nYou can install it manually instead:\n\n\
+                                 mkdir -p ~/.config/haalp/models\n\
+                                 curl -L -o ~/.config/haalp/models/ggml-large-v3-turbo.bin \\\n  {MODEL_URL}"
+                            ),
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => {
+                show_alert(
+                    "Whisper model not found",
+                    "HALp couldn't determine your home directory, so it can't download the speech model.",
+                );
+                std::process::exit(1);
+            }
+        },
     };
 
     // Load auto-return preference
@@ -3847,6 +4114,24 @@ mod tests {
             assert!(path.is_some());
             assert!(path.unwrap().ends_with("ggml-large-v3-turbo.bin"));
         });
+    }
+
+    #[test]
+    fn model_target_path_is_under_config_even_when_missing() {
+        with_temp_home(|home| {
+            let path = model_target_path().expect("home dir is set in test");
+            // Reports the intended location regardless of whether the file exists.
+            assert!(!path.exists());
+            assert_eq!(path, home.join(".config/haalp/models/ggml-large-v3-turbo.bin"));
+        });
+    }
+
+    #[test]
+    fn human_size_switches_to_gb_at_1024_mb() {
+        assert_eq!(human_size(0), "0 MB");
+        assert_eq!(human_size(10 * 1_048_576), "10 MB");
+        assert_eq!(human_size(1024 * 1_048_576), "1.00 GB");
+        assert_eq!(human_size(1536 * 1_048_576), "1.50 GB");
     }
 
     // ========================================================================
