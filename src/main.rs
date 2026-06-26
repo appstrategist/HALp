@@ -1,4 +1,4 @@
-//! Haalp - Hold Fn key, speak, paste transcribed text
+//! HALp - Hold Fn key, speak, paste transcribed text
 //!
 //! Uses local Whisper (large-v3-turbo) for transcription via whisper.cpp.
 //! No cloud APIs, no API keys, no costs.
@@ -246,7 +246,7 @@ fn ensure_corrections_file() {
                 "# Post-processing corrections (one per line)\n\
                  # Format: misspelling=correction\n\
                  # Add corrections here, e.g.:\n\
-                 # Halp=Haalp\n",
+                 # Halp=HALp\n",
             );
         }
     }
@@ -432,7 +432,7 @@ fn log_error(msg: &str) {
 
 fn get_sound_path(name: &str) -> Option<std::path::PathBuf> {
     // 1. Check bundled sounds in app bundle Resources
-    let bundle_path = std::path::Path::new("/Applications/Haalp.app/Contents/Resources/sounds")
+    let bundle_path = std::path::Path::new("/Applications/HALp.app/Contents/Resources/sounds")
         .join(format!("{}.wav", name));
     if bundle_path.exists() {
         return Some(bundle_path);
@@ -477,7 +477,7 @@ fn show_notification(msg: &str) {
         let _pool = NSAutoreleasePool::new(nil);
         let center: id = msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
         let notification: id = msg_send![class!(NSUserNotification), new];
-        let title = NSString::alloc(nil).init_str("Haalp");
+        let title = NSString::alloc(nil).init_str("HALp");
         let body = NSString::alloc(nil).init_str(msg);
         let _: () = msg_send![notification, setTitle: title];
         let _: () = msg_send![notification, setInformativeText: body];
@@ -636,7 +636,7 @@ fn notif_db_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// Whether Haalp can read the Notification Center DB — i.e. Full Disk Access is
+/// Whether HALp can read the Notification Center DB — i.e. Full Disk Access is
 /// granted (required for the notification detector).
 fn has_full_disk_access() -> bool {
     use std::io::Read;
@@ -1692,15 +1692,21 @@ fn get_focused_element_frame() -> Option<(f64, f64, f64, f64)> {
 unsafe fn create_overlay_window() {
     // Register custom view class that draws an orange border
     let superclass = Class::get("NSView").unwrap();
-    if Class::get("HaalpOverlayView").is_none() {
-        let mut decl = ClassDecl::new("HaalpOverlayView", superclass).unwrap();
+    if Class::get("HALpOverlayView").is_none() {
+        let mut decl = ClassDecl::new("HALpOverlayView", superclass).unwrap();
         extern "C" fn draw_rect(_this: &Object, _cmd: Sel, _rect: cocoa::foundation::NSRect) {
             unsafe {
                 let _this_id: id = _this as *const _ as id;
                 let bounds: cocoa::foundation::NSRect = msg_send![_this_id, bounds];
-                let color: id = msg_send![class!(NSColor), colorWithSRGBRed:1.0_f64 green:0.55_f64 blue:0.0_f64 alpha:0.8_f64];
-                let _: () = msg_send![color, setStroke];
                 let path: id = msg_send![class!(NSBezierPath), bezierPathWithRoundedRect:bounds xRadius:4.0_f64 yRadius:4.0_f64];
+                // Translucent orange tint over the whole field — light enough that
+                // the text being dictated stays legible underneath.
+                let fill: id = msg_send![class!(NSColor), colorWithSRGBRed:1.0_f64 green:0.55_f64 blue:0.0_f64 alpha:0.18_f64];
+                let _: () = msg_send![fill, setFill];
+                let _: () = msg_send![path, fill];
+                // Crisp orange border on top of the tint.
+                let border: id = msg_send![class!(NSColor), colorWithSRGBRed:1.0_f64 green:0.55_f64 blue:0.0_f64 alpha:0.85_f64];
+                let _: () = msg_send![border, setStroke];
                 let _: () = msg_send![path, setLineWidth: 3.0_f64];
                 let _: () = msg_send![path, stroke];
             }
@@ -1733,7 +1739,7 @@ unsafe fn create_overlay_window() {
     let _: () = msg_send![window, setCollectionBehavior: (1_u64 | 256_u64)];
     let _: () = msg_send![window, setHasShadow: false];
 
-    let view_class = Class::get("HaalpOverlayView").unwrap();
+    let view_class = Class::get("HALpOverlayView").unwrap();
     let view: id = msg_send![view_class, alloc];
     let view: id = msg_send![view, initWithFrame: frame];
     let _: () = msg_send![window, setContentView: view];
@@ -1846,7 +1852,7 @@ unsafe fn create_onboarding_page_welcome(width: f64, height: f64) -> id {
     let icon = make_centered_label("\u{1F399}\u{FE0F}", 0.0, height - 80.0, width, 50.0, 42.0, false);
     let _: () = msg_send![view, addSubview: icon];
 
-    let title = make_centered_label("Welcome to Haalp", 0.0, height - 130.0, width, 30.0, 22.0, true);
+    let title = make_centered_label("Welcome to HALp", 0.0, height - 130.0, width, 30.0, 22.0, true);
     let _: () = msg_send![view, addSubview: title];
 
     let body_text = "Hold Fn, speak, release.\n\nYour words are transcribed locally on your Mac and pasted into the active app.\n\nNo cloud. No API keys. No cost.";
@@ -1915,7 +1921,7 @@ unsafe fn create_onboarding_page_permissions(width: f64, height: f64, handler: i
     let _: () = msg_send![view, addSubview: dictation_label];
 
     let note = make_label(
-        "Disable macOS Dictation \u{2014} it captures the Fn key\nand prevents Haalp from activating.",
+        "Disable macOS Dictation \u{2014} it captures the Fn key\nand prevents HALp from activating.",
         30.0, y - 40.0, width - 180.0, 36.0, 12.0, false,
     );
     let cell: id = msg_send![note, cell];
@@ -1984,7 +1990,7 @@ extern "C" fn poll_permissions(_this: &Object, _cmd: Sel) {
 extern "C" fn relaunch_app(_this: &Object, _cmd: Sel, _sender: id) {
     let _ = std::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 0.5 && open -n /Applications/Haalp.app")
+        .arg("sleep 0.5 && open -n /Applications/HALp.app")
         .spawn();
     std::process::exit(0);
 }
@@ -2183,7 +2189,7 @@ unsafe fn create_onboarding_window() {
     let width = 480.0_f64;
     let height = 480.0_f64;
 
-    // Use the shared menu handler (HaalpMenuHandler) which has all the
+    // Use the shared menu handler (HALpMenuHandler) which has all the
     // onboarding methods registered. MENU_HANDLER must be set before this
     // is called (create_status_item must run first).
     let handler = MENU_HANDLER as id;
@@ -2201,7 +2207,7 @@ unsafe fn create_onboarding_window() {
     let style_mask: u64 = 1 | 4;
     let window: id = msg_send![class!(NSWindow), alloc];
     let window: id = msg_send![window, initWithContentRect:frame styleMask:style_mask backing:2_u64 defer:0_i8];
-    let _: () = msg_send![window, setTitle: NSString::alloc(nil).init_str("Haalp")];
+    let _: () = msg_send![window, setTitle: NSString::alloc(nil).init_str("HALp")];
     let _: () = msg_send![window, center];
     // Normal level so permission dialogs can appear above it
     let _: () = msg_send![window, setLevel: 0_i64]; // NSNormalWindowLevel
@@ -2470,8 +2476,8 @@ fn check_input_monitoring_permission() -> bool {
         }
         show_alert(
             "Input Monitoring Required",
-            "Haalp needs Input Monitoring permission to detect the Fn key.\n\n\
-             Please grant access in System Settings \u{2192} Privacy & Security \u{2192} Input Monitoring, then relaunch Haalp.",
+            "HALp needs Input Monitoring permission to detect the Fn key.\n\n\
+             Please grant access in System Settings \u{2192} Privacy & Security \u{2192} Input Monitoring, then relaunch HALp.",
         );
         false
     }
@@ -2606,7 +2612,7 @@ extern "C" fn do_nothing(_this: &Object, _cmd: Sel, _sender: id) {}
 
 fn register_menu_handler_class() {
     let superclass = Class::get("NSObject").unwrap();
-    let mut decl = ClassDecl::new("HaalpMenuHandler", superclass).unwrap();
+    let mut decl = ClassDecl::new("HALpMenuHandler", superclass).unwrap();
     unsafe {
         decl.add_method(
             sel!(toggleAutoReturn:),
@@ -2750,7 +2756,7 @@ unsafe fn create_status_item() {
     let button: id = msg_send![status_item, button];
     let _: () = msg_send![button, setTitle: title];
 
-    let handler_class = Class::get("HaalpMenuHandler").unwrap();
+    let handler_class = Class::get("HALpMenuHandler").unwrap();
     let handler: id = msg_send![handler_class, new];
     let _: () = msg_send![handler, retain];
     MENU_HANDLER = handler as *mut Object;
@@ -2860,7 +2866,7 @@ unsafe fn create_status_item() {
     let separator2: id = msg_send![class!(NSMenuItem), separatorItem];
     let _: () = msg_send![menu, addItem: separator2];
 
-    let quit_title = NSString::alloc(nil).init_str("Quit Haalp");
+    let quit_title = NSString::alloc(nil).init_str("Quit HALp");
     let quit_key = NSString::alloc(nil).init_str("q");
     let quit_item: id = msg_send![class!(NSMenuItem), alloc];
     let quit_item: id = msg_send![quit_item, initWithTitle: quit_title action: sel!(terminate:) keyEquivalent: quit_key];
@@ -2970,18 +2976,18 @@ fn run_event_tap(state: Arc<AppState>) {
         SHOW_ONBOARDING_ON_LAUNCH.store(false, Ordering::SeqCst);
         unsafe {
             let superclass = Class::get("NSObject").unwrap();
-            if Class::get("HaalpOnboardingLauncher").is_none() {
+            if Class::get("HALpOnboardingLauncher").is_none() {
                 extern "C" fn do_show_onboarding(_this: &Object, _cmd: Sel) {
                     show_onboarding();
                 }
-                let mut decl = ClassDecl::new("HaalpOnboardingLauncher", superclass).unwrap();
+                let mut decl = ClassDecl::new("HALpOnboardingLauncher", superclass).unwrap();
                 decl.add_method(
                     sel!(doShowOnboarding),
                     do_show_onboarding as extern "C" fn(&Object, Sel),
                 );
                 decl.register();
             }
-            let launcher_class = Class::get("HaalpOnboardingLauncher").unwrap();
+            let launcher_class = Class::get("HALpOnboardingLauncher").unwrap();
             let launcher: id = msg_send![launcher_class, new];
             let _: () = msg_send![launcher, retain];
             let _: () = msg_send![launcher, performSelector:sel!(doShowOnboarding) withObject:nil afterDelay:0.5_f64];
@@ -3030,7 +3036,7 @@ fn main() {
     // Record startup and route panics to error.log. The app runs headless
     // (launched via `open`), so without this a crash or a quickly-dismissed
     // error dialog would leave no trace. Reviewable at ~/.config/haalp/error.log.
-    log_error(&format!("Haalp {} starting", env!("CARGO_PKG_VERSION")));
+    log_error(&format!("HALp {} starting", env!("CARGO_PKG_VERSION")));
     std::panic::set_hook(Box::new(|info| {
         log_error(&format!("PANIC: {}", info));
     }));

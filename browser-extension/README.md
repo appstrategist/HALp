@@ -1,7 +1,7 @@
-# Haalp Browser Bridge
+# HALp Browser Bridge
 
 Detects when **ChatGPT or Claude finishes responding in a browser tab** and
-signals the Haalp app — so you get the same completion sound/notification for
+signals the HALp app — so you get the same completion sound/notification for
 web usage as for the desktop apps. Requires `python3` (ships with the Xcode
 Command Line Tools).
 
@@ -15,7 +15,7 @@ app name (`claude`/`chatgpt`) to `~/.config/haalp/.browser_done`.
 content.js (MutationObserver on the Stop button)
    → background.js (sendNativeMessage)
       → haalp-bridge.py (touch ~/.config/haalp/.browser_done)
-         → Haalp's BrowserBridge detector (watches that file's mtime)
+         → HALp's BrowserBridge detector (watches that file's mtime)
             → notification
 ```
 
@@ -37,7 +37,7 @@ content.js (MutationObserver on the Stop button)
    (For Chrome Canary/Chromium/Edge, use the matching
    `NativeMessagingHosts` directory.)
 
-3. **Enable the detector** in Haalp: it's on by default; the `Detect via
+3. **Enable the detector** in HALp: it's on by default; the `Detect via
    browser` item lives under the menu bar **AI Watcher** submenu.
 
 ## Notes

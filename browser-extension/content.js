@@ -1,8 +1,8 @@
-// Haalp Bridge content script.
+// HALp Bridge content script.
 //
 // Detects when a web ChatGPT/Claude response finishes by watching for the
 // "stop" button (shown while streaming) to disappear, then tells the
-// background worker — which forwards it to the Haalp native host.
+// background worker — which forwards it to the HALp native host.
 //
 // Content-blind: we only look at button labels, never the conversation.
 (function () {

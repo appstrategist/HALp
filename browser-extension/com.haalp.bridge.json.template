@@ -1,6 +1,6 @@
 {
   "name": "com.haalp.bridge",
-  "description": "Haalp browser completion bridge",
+  "description": "HALp browser completion bridge",
   "path": "REPLACE_WITH_ABSOLUTE_PATH_TO/haalp-bridge.py",
   "type": "stdio",
   "allowed_origins": ["chrome-extension://REPLACE_WITH_EXTENSION_ID/"]

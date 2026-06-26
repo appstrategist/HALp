@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Haalp native-messaging host.
+"""HALp native-messaging host.
 
-Receives a completion event from the Haalp browser extension and signals the
-Haalp app by writing the app label to ~/.config/haalp/.browser_done (whose
+Receives a completion event from the HALp browser extension and signals the
+HALp app by writing the app label to ~/.config/haalp/.browser_done (whose
 mtime the app's BrowserBridge detector watches). Stores no conversation data.
 """
 import json

@@ -1,10 +1,10 @@
-# Haalp
+# HALp
 
 A macOS menu bar app for voice-to-text and AI completion notifications. Hold Fn, speak, release — transcribed text is pasted into whatever app you're using. Plus, get notified when Claude Desktop finishes responding.
 
 Runs entirely offline using [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) via [whisper.cpp](https://github.com/ggerganov/whisper.cpp). No cloud APIs, no API keys, no costs.
 
-Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik), which uses Deepgram/Groq cloud APIs. Haalp replaces those with fully local transcription powered by whisper.cpp with Metal GPU acceleration.
+Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://github.com/evoleinik), which uses Deepgram/Groq cloud APIs. HALp replaces those with fully local transcription powered by whisper.cpp with Metal GPU acceleration.
 
 ## Features
 
@@ -20,7 +20,7 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 - Fires whether or not the app is focused (sound, desktop notification, menu bar flash, dock bounce)
 - An **ensemble of detectors** for reliability: macOS notifications, network activity, the Send/Stop button, window title, and (for web) a browser extension
 - Privacy-first: every detector is content-blind — it reads metadata (notification timestamps, byte counts, button labels), never your conversation
-- 30-second per-app cooldown between notifications to avoid spam
+- 12-second per-app cooldown between notifications to avoid spam
 
 ## How it works
 
@@ -36,11 +36,11 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 
 ### AI Watcher
 
-Haalp watches Claude Desktop and ChatGPT with several complementary, content-blind detectors and fires a notification (regardless of focus) when any of them sees a response finish — debounced per app by a 30-second cooldown:
+HALp watches Claude Desktop and ChatGPT with several complementary, content-blind detectors and fires a notification (regardless of focus) when any of them sees a response finish — debounced per app by a 12-second cooldown:
 
-- **Notifications** (primary) — when an app delivers a "response ready" notification to macOS, Haalp sees it. Catches background conversations; requires Full Disk Access. Covers Claude and ChatGPT.
-- **Network activity** — the response *is* the stream, so Haalp watches per-process byte rate go busy → idle. No extra permission, but **off by default** (it's heuristic and can be noisy); opt in via the menu.
-- **Send/Stop button** — while the app is focused, Haalp reads the composer's Stop→Send flip via the Accessibility API.
+- **Notifications** (primary) — when an app delivers a "response ready" notification to macOS, HALp sees it. Catches background conversations; requires Full Disk Access. Covers Claude and ChatGPT.
+- **Network activity** — the response *is* the stream, so HALp watches per-process byte rate go busy → idle. No extra permission, but **off by default** (it's heuristic and can be noisy); opt in via the menu.
+- **Send/Stop button** — while the app is focused, HALp reads the composer's Stop→Send flip via the Accessibility API.
 - **Window title** — the original 🔔-bell / idle heuristic, kept as a fallback.
 - **Browser** — an optional extension reports completions for web ChatGPT/Claude (see [`browser-extension/`](browser-extension/)).
 
@@ -78,7 +78,7 @@ This is ~1.5 GB and only needs to be downloaded once.
 bash build-app.sh
 ```
 
-This builds the binary with Metal GPU acceleration, signs it with a developer certificate, and installs to `/Applications/Haalp.app`.
+This builds the binary with Metal GPU acceleration, signs it with a developer certificate, and installs to `/Applications/HALp.app`.
 
 To build a `.pkg` installer for distribution instead:
 
@@ -89,14 +89,14 @@ bash build-pkg.sh
 ### 4. Launch
 
 ```bash
-open /Applications/Haalp.app
+open /Applications/HALp.app
 ```
 
 ### 5. Grant permissions
 
-On first launch (or any launch where a permission is missing), Haalp shows an **onboarding wizard** that walks you through each required permission with buttons that trigger the native OS permission dialogs directly.
+On first launch (or any launch where a permission is missing), HALp shows an **onboarding wizard** that walks you through each required permission with buttons that trigger the native OS permission dialogs directly.
 
-Haalp needs three macOS permissions:
+HALp needs three macOS permissions:
 
 | Permission | Purpose |
 |------------|---------|
@@ -104,14 +104,14 @@ Haalp needs three macOS permissions:
 | **Microphone** | Record your voice while Fn is held |
 | **Accessibility** | Paste transcribed text, highlight the active text field, and monitor AI app window titles |
 
-You also need to **disable macOS Dictation**, which captures the Fn key and prevents Haalp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
+You also need to **disable macOS Dictation**, which captures the Fn key and prevents HALp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
 
 ## Menu bar
 
 Click the 🟠 icon in the menu bar:
 
 ```
-🟠 Haalp
+🟠 HALp
 ├── Voice ▸
 │   ├── ✓ Press Return after paste
 │   ├── ✓ Bilingual
@@ -137,7 +137,7 @@ Click the 🟠 icon in the menu bar:
 ├── ─────────
 ├── Help…
 ├── ─────────
-└── Quit Haalp
+└── Quit HALp
 ```
 
 ### Voice options
@@ -179,7 +179,7 @@ Fix words Whisper consistently gets wrong using find/replace pairs:
 ```bash
 cat > ~/.config/haalp/corrections << 'EOF'
 # Format: misspelling=correction (one per line)
-Halp=Haalp
+Halp=HALp
 kube control=kubectl
 EOF
 ```
@@ -195,7 +195,7 @@ The AI Watcher's detectors need different things:
 - **Network activity** and **window title** need no extra permission.
 - **Browser** (web ChatGPT/Claude) needs the optional extension in [`browser-extension/`](browser-extension/) — load it unpacked in Chrome and register its native host (see that folder's README). Requires `python3`.
 
-Haalp reads only metadata from each source (notification timestamps and app ids, per-process byte counts, AX button labels) — never your conversations.
+HALp reads only metadata from each source (notification timestamps and app ids, per-process byte counts, AX button labels) — never your conversations.
 
 ### Advanced: Electron remote debugging (optional, not built in)
 
@@ -205,7 +205,7 @@ For the most precise Claude Desktop signal you can launch it with Chrome DevTool
 open -a "Claude" --args --remote-debugging-port=9222
 ```
 
-This exposes a local CDP endpoint a custom script could observe for the streaming state. It isn't wired into Haalp by default (it needs a WebSocket client dependency and relaunching Claude with the flag), but the hook is there if you want to build on it.
+This exposes a local CDP endpoint a custom script could observe for the streaming state. It isn't wired into HALp by default (it needs a WebSocket client dependency and relaunching Claude with the flag), but the hook is there if you want to build on it.
 
 ## Configuration files
 
@@ -233,7 +233,7 @@ All config lives in `~/.config/haalp/`:
 
 ## How it differs from FnKey
 
-| | FnKey | Haalp |
+| | FnKey | HALp |
 |---|-------|---------|
 | **Transcription** | Cloud (Deepgram/Groq) | Local (whisper.cpp) |
 | **API keys required** | Yes | No |
@@ -247,7 +247,7 @@ All config lives in `~/.config/haalp/`:
 
 ## Privacy
 
-Haalp is completely offline and local. Nothing leaves your machine.
+HALp is completely offline and local. Nothing leaves your machine.
 
 - **No network calls** — no analytics, no telemetry, no phone-home
 - **Microphone** — only active while you hold Fn (yellow macOS indicator confirms this)

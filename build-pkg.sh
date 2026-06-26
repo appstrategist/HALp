@@ -1,29 +1,29 @@
 #!/bin/bash
-# Produces Haalp.pkg — a double-click installer for end users.
+# Produces HALp.pkg — a double-click installer for end users.
 # No Terminal required: user opens the .pkg, clicks through the wizard, done.
 set -e
 
 VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-PKG_NAME="Haalp-$VERSION.pkg"
+PKG_NAME="HALp-$VERSION.pkg"
 
 # Build and install to /Applications first
 ./build-app.sh
 
 echo "Creating installer package..."
 
-# postinstall script: launch Haalp after installation
+# postinstall script: launch HALp after installation
 mkdir -p pkg-scripts
 cat > pkg-scripts/postinstall << 'EOF'
 #!/bin/bash
-open /Applications/Haalp.app
+open /Applications/HALp.app
 exit 0
 EOF
 chmod +x pkg-scripts/postinstall
 
 # Build the .pkg
 pkgbuild \
-    --root /Applications/Haalp.app \
-    --install-location /Applications/Haalp.app \
+    --root /Applications/HALp.app \
+    --install-location /Applications/HALp.app \
     --scripts pkg-scripts \
     --identifier "com.haalp" \
     --version "$VERSION" \

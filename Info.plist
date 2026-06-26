@@ -5,9 +5,9 @@
     <key>CFBundleIdentifier</key>
     <string>com.haalp</string>
     <key>CFBundleName</key>
-    <string>Haalp</string>
+    <string>HALp</string>
     <key>CFBundleDisplayName</key>
-    <string>Haalp</string>
+    <string>HALp</string>
     <key>CFBundleExecutable</key>
     <string>haalp</string>
     <key>CFBundleVersion</key>
@@ -23,8 +23,8 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Haalp needs microphone access to record your voice for transcription.</string>
+    <string>HALp needs microphone access to record your voice for transcription.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Haalp needs automation access to paste transcribed text.</string>
+    <string>HALp needs automation access to paste transcribed text.</string>
 </dict>
 </plist>

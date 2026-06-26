@@ -1,8 +1,11 @@
 #!/bin/bash
 set -e
 
-APP_NAME="Haalp"
+APP_NAME="HALp"
 BUNDLE_DIR="$APP_NAME.app"
+# The cert name is the app's code-signing identity, which macOS ties TCC
+# permission grants to. Keep it unchanged across the rename so Input
+# Monitoring / Accessibility / Mic / Full Disk Access grants don't reset.
 CERT_NAME="Haalp Self-Signed"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
@@ -71,6 +74,9 @@ codesign --force --deep --sign "$CERT_NAME" \
     --entitlements entitlements.plist \
     --identifier "com.haalp" \
     "$INSTALL_DIR"
+
+# Remove the pre-rename bundle so only HALp.app remains (no-op after first run).
+rm -rf "/Applications/Haalp.app"
 
 echo "Done!"
 echo ""

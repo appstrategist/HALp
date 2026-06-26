@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Haalp Bridge",
+  "name": "HALp Bridge",
   "version": "1.0",
-  "description": "Tells Haalp when ChatGPT or Claude finishes responding in the browser.",
+  "description": "Tells HALp when ChatGPT or Claude finishes responding in the browser.",
   "permissions": ["nativeMessaging"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
