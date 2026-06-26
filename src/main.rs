@@ -401,6 +401,8 @@ fn read_config_file(name: &str) -> Option<String> {
     if key.is_empty() { None } else { Some(key.to_string()) }
 }
 
+const MAX_LOG_BYTES: u64 = 1_000_000;
+
 fn log_error(msg: &str) {
     if let Some(home) = home_dir() {
         let dir = std::path::Path::new(&home).join(".config").join("haalp");
@@ -408,6 +410,18 @@ fn log_error(msg: &str) {
         // or before other setup has run.
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("error.log");
+        // Cap the log: once it passes MAX_LOG_BYTES, keep only the most recent
+        // half (trimmed to a line boundary) so it can't grow unbounded.
+        if std::fs::metadata(&path).map_or(false, |m| m.len() > MAX_LOG_BYTES) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let cut = bytes.len().saturating_sub((MAX_LOG_BYTES / 2) as usize);
+                let start = bytes[cut..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(cut, |i| cut + i + 1);
+                let _ = std::fs::write(&path, &bytes[start..]);
+            }
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(f, "[{}] {}", now, msg);
@@ -592,16 +606,17 @@ fn notify_ai_complete(app: AiApp) {
                 let done_title = NSString::alloc(nil).init_str("🟢");
                 let button: id = msg_send![STATUS_ITEM as id, button];
                 let _: () = msg_send![button, setTitle: done_title];
+                let _: () = msg_send![done_title, release]; // setTitle keeps its own retain
             }
         }
         thread::spawn(|| {
             thread::sleep(Duration::from_secs(5));
             unsafe {
                 if !STATUS_ITEM.is_null() {
-                    let _pool = NSAutoreleasePool::new(nil);
                     let orig_title = NSString::alloc(nil).init_str("🟠");
                     let button: id = msg_send![STATUS_ITEM as id, button];
                     let _: () = msg_send![button, setTitle: orig_title];
+                    let _: () = msg_send![orig_title, release];
                 }
             }
         });
@@ -665,6 +680,46 @@ fn is_ai_app_running(app: AiApp) -> bool {
     ai_app_pid(app).is_some()
 }
 
+/// Run a command with a hard timeout, returning its stdout on success.
+///
+/// `Command::output()` blocks forever if the child hangs (e.g. `osascript`
+/// driving an unresponsive System Events — which the watcher invokes every
+/// tick), silently freezing detection. Read stdout on a helper thread so a full
+/// pipe can't deadlock, and kill the child if it overruns the deadline.
+fn run_with_timeout(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        let _ = tx.send(s);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = rx.recv().unwrap_or_default();
+                return if status.success() { Some(out) } else { None };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Front-window title of an AI app via osascript (no extra permissions).
 fn get_ai_title(app: AiApp) -> Option<String> {
     let script = format!(
@@ -681,12 +736,9 @@ fn get_ai_title(app: AiApp) -> Option<String> {
 end tell"#,
         app.bundle_id()
     );
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .ok()?;
-    let title = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut cmd = std::process::Command::new("osascript");
+    cmd.arg("-e").arg(&script);
+    let title = run_with_timeout(cmd, Duration::from_secs(3))?.trim().to_string();
     if title.is_empty() { None } else { Some(title) }
 }
 
@@ -766,16 +818,9 @@ impl NotificationDbDetector {
 
     fn query(&self, sql: &str) -> Option<String> {
         let db = notif_db_path()?;
-        let out = std::process::Command::new("sqlite3")
-            .arg("-readonly")
-            .arg(&db)
-            .arg(sql)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut cmd = std::process::Command::new("sqlite3");
+        cmd.arg("-readonly").arg(&db).arg(sql);
+        run_with_timeout(cmd, Duration::from_secs(3))
     }
 }
 
@@ -908,45 +953,24 @@ impl CompletionDetector for TitleBellDetector {
 /// Bytes/sec above which an app is considered actively streaming a response.
 const NET_STREAM_THRESHOLD: u64 = 8192;
 
-/// Parse `nettop -J bytes_in` output into per-sample lists of (process_name,
-/// bytes_in), split on the repeated header line. With `-L 2 -s 1` the two
-/// samples are one second apart, so the per-app delta is a one-second rate.
-fn parse_nettop_samples(output: &str) -> Vec<Vec<(String, u64)>> {
-    let mut samples: Vec<Vec<(String, u64)>> = Vec::new();
-    let mut current: Option<Vec<(String, u64)>> = None;
-    for line in output.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(',') {
-            // Header line (`,bytes_in,`) — start a new sample block.
-            if let Some(s) = current.take() {
-                samples.push(s);
-            }
-            current = Some(Vec::new());
-            continue;
-        }
-        let mut fields = line.split(',');
-        let name_pid = fields.next().unwrap_or("");
-        let bytes = fields.next().unwrap_or("").trim();
-        if let Ok(b) = bytes.parse::<u64>() {
-            // Strip the ".pid" suffix to recover the process name.
-            let name = match name_pid.rfind('.') {
-                Some(dot) if name_pid[dot + 1..].chars().all(|c| c.is_ascii_digit()) => {
-                    &name_pid[..dot]
-                }
-                _ => name_pid,
-            };
-            if let Some(ref mut s) = current {
-                s.push((name.to_string(), b));
-            }
-        }
+/// Parse one `nettop -J bytes_in` data row (`name.pid,bytes_in,`) into
+/// (process_name, bytes_in). Returns None for header / blank / unparseable
+/// lines. The streaming monitor calls this per line; bytes_in is cumulative
+/// since nettop started, so the delta between two refreshes is a one-second rate.
+fn parse_nettop_row(line: &str) -> Option<(String, u64)> {
+    let line = line.trim_end();
+    if line.is_empty() || line.starts_with(',') {
+        return None;
     }
-    if let Some(s) = current.take() {
-        samples.push(s);
-    }
-    samples
+    let mut fields = line.split(',');
+    let name_pid = fields.next().unwrap_or("");
+    let b = fields.next().unwrap_or("").trim().parse::<u64>().ok()?;
+    // Strip the ".pid" suffix to recover the process name.
+    let name = match name_pid.rfind('.') {
+        Some(dot) if name_pid[dot + 1..].chars().all(|c| c.is_ascii_digit()) => &name_pid[..dot],
+        _ => name_pid,
+    };
+    Some((name.to_string(), b))
 }
 
 /// Total bytes for all of an app's processes (case-sensitive name prefix, so
@@ -959,8 +983,89 @@ fn app_bytes(sample: &[(String, u64)], app: AiApp) -> u64 {
         .sum()
 }
 
+/// Latest one-second byte rate per app, published by the background nettop
+/// monitor and read by the network detector — so the detector never spawns a
+/// (one-second-blocking) nettop itself. 0 when the monitor is off or idle.
+static NET_RATE_CLAUDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NET_RATE_CHATGPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn net_rate_slot(app: AiApp) -> &'static std::sync::atomic::AtomicU64 {
+    match app {
+        AiApp::Claude => &NET_RATE_CLAUDE,
+        AiApp::ChatGpt => &NET_RATE_CHATGPT,
+    }
+}
+
+/// Background monitor: one long-lived `nettop -L 0` stream (CSV, one refresh per
+/// second) feeds the per-app byte rates above. This replaces spawning a
+/// one-second-blocking `nettop` on every watcher tick. nettop only runs while
+/// the network source is enabled; on any failure the rates fall back to 0, so
+/// the detector simply sees "idle" and never false-fires.
+fn start_network_monitor() {
+    thread::spawn(|| {
+        let enabled = || {
+            WATCHER_ENABLED.load(Ordering::SeqCst) && WATCHER_SRC_NETWORK.load(Ordering::SeqCst)
+        };
+        loop {
+            if !enabled() {
+                net_rate_slot(AiApp::Claude).store(0, Ordering::SeqCst);
+                net_rate_slot(AiApp::ChatGpt).store(0, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let spawned = std::process::Command::new("nettop")
+                .args(["-P", "-x", "-L", "0", "-s", "1", "-J", "bytes_in"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let mut child = match spawned {
+                Ok(c) => c,
+                Err(_) => {
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+            };
+            if let Some(stdout) = child.stdout.take() {
+                use std::io::BufRead;
+                let mut prev: Option<Vec<(String, u64)>> = None;
+                let mut current: Vec<(String, u64)> = Vec::new();
+                for line in std::io::BufReader::new(stdout).lines() {
+                    if !enabled() {
+                        break; // source turned off — stop streaming
+                    }
+                    let Ok(line) = line else { break };
+                    if line.trim_end().starts_with(',') {
+                        // Header marks a refresh boundary: publish the completed
+                        // refresh's rate (vs the prior one) and roll it forward.
+                        if !current.is_empty() {
+                            if let Some(ref p) = prev {
+                                for app in AiApp::ALL {
+                                    let rate = app_bytes(&current, app)
+                                        .saturating_sub(app_bytes(p, app));
+                                    net_rate_slot(app).store(rate, Ordering::SeqCst);
+                                }
+                            }
+                            prev = Some(std::mem::take(&mut current));
+                        }
+                        continue;
+                    }
+                    if let Some(row) = parse_nettop_row(&line) {
+                        current.push(row);
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            net_rate_slot(AiApp::Claude).store(0, Ordering::SeqCst);
+            net_rate_slot(AiApp::ChatGpt).store(0, Ordering::SeqCst);
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 /// Detector: an app streaming bytes from its API and then going idle marks the
 /// end of a response. Content-blind (byte counts only); needs no permission.
+/// Byte rates come from the background monitor, so polling never blocks.
 struct NetworkIdleDetector {
     streak: std::collections::HashMap<AiApp, u32>,
 }
@@ -981,30 +1086,15 @@ impl CompletionDetector for NetworkIdleDetector {
     }
 
     fn poll(&mut self) -> Vec<DoneSignal> {
+        // Byte rates come from the background nettop monitor, so this poll is
+        // non-blocking — no per-tick subprocess.
         let mut signals = Vec::new();
-        if !AiApp::ALL.into_iter().any(is_ai_app_running) {
-            return signals;
-        }
-        // Two samples one second apart → the delta is a one-second byte rate.
-        let out = match std::process::Command::new("nettop")
-            .args(["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in"])
-            .output()
-        {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            _ => return signals,
-        };
-        let samples = parse_nettop_samples(&out);
-        if samples.len() < 2 {
-            return signals;
-        }
-        let (first, last) = (&samples[0], &samples[samples.len() - 1]);
         for app in AiApp::ALL {
             if !is_ai_app_running(app) {
                 self.streak.remove(&app);
                 continue;
             }
-            let rate = app_bytes(last, app).saturating_sub(app_bytes(first, app));
-            let now_streaming = rate >= NET_STREAM_THRESHOLD;
+            let now_streaming = net_rate_slot(app).load(Ordering::SeqCst) >= NET_STREAM_THRESHOLD;
             let streak = self.streak.entry(app).or_insert(0);
             if network_completion(*streak, now_streaming) {
                 signals.push(DoneSignal { app, source: "network-idle" });
@@ -1303,6 +1393,9 @@ fn start_watcher_thread() {
         } else {
             log_error("AI Watcher: no Accessibility — Send/Stop detector idle (grant in System Settings > Privacy & Security > Accessibility)");
         }
+        // One long-lived nettop stream feeds the network detector's byte rates
+        // (instead of a blocking nettop spawn every tick).
+        start_network_monitor();
         let mut detectors: Vec<Box<dyn CompletionDetector>> = vec![
             Box::new(NotificationDbDetector::new()),
             Box::new(NetworkIdleDetector::new()),
@@ -2317,16 +2410,6 @@ fn stop_recording(state: &Arc<AppState>) {
     }
 
     let sample_rate = state.sample_rate.load(Ordering::SeqCst);
-    // Diagnostic: peak amplitude tells silence (mic) apart from a transcription
-    // miss. ~0.000 = the mic captured silence; >0.05 = real audio was recorded.
-    let peak = audio.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
-    log_error(&format!(
-        "Recording captured: {} samples @ {} Hz, peak {:.4} (~{:.1}s)",
-        audio.len(),
-        sample_rate,
-        peak,
-        audio.len() as f32 / sample_rate.max(1) as f32
-    ));
     let keywords = state.keywords.clone();
     let whisper_ctx = Arc::clone(&state.whisper_ctx);
 
@@ -3812,12 +3895,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_nettop_samples_splits_blocks_and_strips_pid() {
-        let out = ",bytes_in,\nClaude.77550,100,\nClaude Helper.77557,200,\n,bytes_in,\nClaude.77550,150,\nClaude Helper.77557,900,\n";
-        let s = parse_nettop_samples(out);
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0], vec![("Claude".to_string(), 100), ("Claude Helper".to_string(), 200)]);
-        assert_eq!(s[1], vec![("Claude".to_string(), 150), ("Claude Helper".to_string(), 900)]);
+    fn parse_nettop_row_parses_and_strips_pid() {
+        assert_eq!(parse_nettop_row("Claude.77550,100,"), Some(("Claude".to_string(), 100)));
+        assert_eq!(
+            parse_nettop_row("Claude Helper.77557,200,"),
+            Some(("Claude Helper".to_string(), 200))
+        );
+        // Header, blank, and unparseable rows are skipped.
+        assert_eq!(parse_nettop_row(",bytes_in,"), None);
+        assert_eq!(parse_nettop_row(""), None);
+        assert_eq!(parse_nettop_row("NoBytesField"), None);
     }
 
     #[test]
