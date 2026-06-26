@@ -39,7 +39,7 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 Haalp watches Claude Desktop and ChatGPT with several complementary, content-blind detectors and fires a notification (regardless of focus) when any of them sees a response finish — debounced per app by a 30-second cooldown:
 
 - **Notifications** (primary) — when an app delivers a "response ready" notification to macOS, Haalp sees it. Catches background conversations; requires Full Disk Access. Covers Claude and ChatGPT.
-- **Network activity** — the response *is* the stream, so Haalp watches per-process byte rate go busy → idle. No extra permission.
+- **Network activity** — the response *is* the stream, so Haalp watches per-process byte rate go busy → idle. No extra permission, but **off by default** (it's heuristic and can be noisy); opt in via the menu.
 - **Send/Stop button** — while the app is focused, Haalp reads the composer's Stop→Send flip via the Accessibility API.
 - **Window title** — the original 🔔-bell / idle heuristic, kept as a fallback.
 - **Browser** — an optional extension reports completions for web ChatGPT/Claude (see [`browser-extension/`](browser-extension/)).
@@ -128,7 +128,7 @@ Click the 🟠 icon in the menu bar:
 │   ├── ✓ Dock bounce
 │   ├── ─────────
 │   ├── ✓ Detect via notifications
-│   ├── ✓ Detect via network activity
+│   ├──   Detect via network activity   (off by default — heuristic)
 │   ├── ✓ Detect via Send/Stop button
 │   ├── ✓ Detect via browser
 │   ├── ✓ Detect via window title
@@ -226,7 +226,8 @@ All config lives in `~/.config/haalp/`:
 | `watcher_flash` | Contains "0" to disable menu bar flash |
 | `watcher_bounce` | Contains "0" to disable dock bounce |
 | `watcher_app_claude` / `watcher_app_chatgpt` | Contains "0" to stop watching that app |
-| `watcher_src_notifdb` / `watcher_src_network` / `watcher_src_ax` / `watcher_src_browser` / `watcher_src_title` | Contains "0" to disable that detector |
+| `watcher_src_notifdb` / `watcher_src_ax` / `watcher_src_browser` / `watcher_src_title` | Contains "0" to disable that detector (on by default) |
+| `watcher_src_network` | Contains "1" to **enable** the network detector (off by default — heuristic, noisier) |
 | `.browser_done` | Trigger file written by the browser bridge (internal) |
 | `error.log` | Error log + AI Watcher activity |
 
