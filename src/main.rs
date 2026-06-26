@@ -1009,7 +1009,7 @@ impl CompletionDetector for NetworkIdleDetector {
             if network_completion(*streak, now_streaming) {
                 signals.push(DoneSignal { app, source: "network-idle" });
             }
-            *streak = if now_streaming { streak.saturating_add(1) } else { 0 };
+            *streak = next_streak(*streak, now_streaming);
         }
         signals
     }
@@ -1112,10 +1112,8 @@ fn ax_collect_buttons(
         .or_else(|| ax_string(elem, "AXHelp"))
         .or_else(|| ax_string(elem, "AXValue"))
         .unwrap_or_default();
-    if !label.trim().is_empty() {
-        let r = role.strip_prefix("AX").unwrap_or(&role);
-        let l: String = label.trim().chars().take(40).collect();
-        out.push(format!("{}:{}", r, l));
+    if let Some(formatted) = ax_format_label(&role, &label) {
+        out.push(formatted);
     }
     for (i, child) in ax_children(elem).into_iter().enumerate() {
         if i < AX_MAX_CHILDREN {
@@ -1152,11 +1150,35 @@ fn ax_button_labels(pid: i32) -> Vec<String> {
     out
 }
 
+/// Format an AX element's role+label (`Button:Send`) for matching/display, or
+/// None if the element is unlabeled.
+fn ax_format_label(role: &str, label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    let r = role.strip_prefix("AX").unwrap_or(role);
+    let l: String = label.chars().take(40).collect();
+    Some(format!("{}:{}", r, l))
+}
+
+/// Whether a button label marks the "generating" stop control.
+fn label_indicates_stop(label: &str) -> bool {
+    label.to_lowercase().contains("stop")
+}
+
+/// Next streaming-streak count for the network detector.
+fn next_streak(streak: u32, now_streaming: bool) -> u32 {
+    if now_streaming {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 /// Whether the app currently shows a "stop" button (i.e. is generating).
 fn ax_app_has_stop_button(pid: i32) -> bool {
-    ax_button_labels(pid)
-        .iter()
-        .any(|l| l.to_lowercase().contains("stop"))
+    ax_button_labels(pid).iter().any(|l| label_indicates_stop(l))
 }
 
 /// Detector: watch the frontmost AI app's composer Send/Stop control; a
@@ -1195,9 +1217,7 @@ impl CompletionDetector for AxButtonDetector {
             Some(p) => p,
             None => return signals,
         };
-        let now_generating = ax_button_labels(pid)
-            .iter()
-            .any(|l| l.to_lowercase().contains("stop"));
+        let now_generating = ax_button_labels(pid).iter().any(|l| label_indicates_stop(l));
         let was = self.generating.insert(app, now_generating).unwrap_or(false);
         if was && !now_generating {
             signals.push(DoneSignal { app, source: "ax-button" });
@@ -3846,6 +3866,70 @@ mod tests {
         assert_eq!(browser_done_app("chatgpt\n"), Some(AiApp::ChatGpt));
         assert_eq!(browser_done_app("ai"), None);
         assert_eq!(browser_done_app(""), None);
+    }
+
+    #[test]
+    fn aiapp_labels() {
+        assert_eq!(AiApp::Claude.label(), "Claude");
+        assert_eq!(AiApp::ChatGpt.label(), "ChatGPT");
+    }
+
+    #[test]
+    fn ax_format_label_formats_and_filters() {
+        assert_eq!(ax_format_label("AXButton", "Send"), Some("Button:Send".to_string()));
+        assert_eq!(
+            ax_format_label("AXMenuItem", "  Compose  "),
+            Some("MenuItem:Compose".to_string())
+        );
+        assert_eq!(ax_format_label("AXButton", ""), None);
+        assert_eq!(ax_format_label("AXButton", "   "), None);
+        // Unknown role passes through; label truncates to 40 chars.
+        let out = ax_format_label("Custom", &"x".repeat(50)).unwrap();
+        assert_eq!(out, format!("Custom:{}", "x".repeat(40)));
+    }
+
+    #[test]
+    fn label_indicates_stop_logic() {
+        assert!(label_indicates_stop("Stop generating"));
+        assert!(label_indicates_stop("Button:Stop response"));
+        assert!(label_indicates_stop("STOP"));
+        assert!(!label_indicates_stop("Send"));
+        assert!(!label_indicates_stop(""));
+    }
+
+    #[test]
+    fn next_streak_accumulates_and_resets() {
+        assert_eq!(next_streak(0, true), 1);
+        assert_eq!(next_streak(2, true), 3);
+        assert_eq!(next_streak(5, false), 0); // idle resets
+        assert_eq!(next_streak(u32::MAX, true), u32::MAX); // saturates
+    }
+
+    #[test]
+    fn notif_db_path_under_group_containers() {
+        let _guard = HOME_TEST_LOCK.lock().unwrap();
+        let orig = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/tmp/haalp_ndb");
+        assert_eq!(
+            notif_db_path(),
+            Some(std::path::PathBuf::from(
+                "/tmp/haalp_ndb/Library/Group Containers/group.com.apple.usernoted/db2/db"
+            ))
+        );
+        match orig {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn has_full_disk_access_returns_bool() {
+        let _ = has_full_disk_access();
+    }
+
+    #[test]
+    fn frontmost_ai_app_does_not_panic() {
+        let _ = frontmost_ai_app();
     }
 
     // ========================================================================
