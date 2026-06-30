@@ -108,6 +108,20 @@ HALp needs three macOS permissions:
 
 You also need to **disable macOS Dictation**, which captures the Fn key and prevents HALp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
 
+### Setting up on another Mac
+
+Build from source on each Mac — **don't copy `HALp.app` between machines**. Permission grants (Input Monitoring, Microphone, Accessibility) are per-machine and macOS pins each one to the signing certificate that was in use when you granted it. `build-app.sh` generates its own stable self-signed certificate per machine, so a bundle signed on one Mac won't satisfy Gatekeeper or match the other Mac's grants. Just `git clone` and `bash build-app.sh` on the second Mac, then grant the three permissions there.
+
+**If permissions look granted but don't work** (the toggle is on in System Settings, yet HALp still reports a permission as missing), the grant is stale — it's pinned to a *previous* signing identity (e.g. an Apple Development certificate from an earlier build). This happens when the app gets re-signed with a different identity than the one in place when you first granted. Clear the stale grants and re-grant:
+
+```bash
+tccutil reset Accessibility com.haalp
+tccutil reset ListenEvent com.haalp   # Input Monitoring
+tccutil reset Microphone com.haalp
+```
+
+Then relaunch HALp and grant the permissions again — the fresh grants pin to the current self-signed certificate, which `build-app.sh` reuses on every future build, so this won't recur.
+
 ## Menu bar
 
 Click the 🟠 icon in the menu bar:
