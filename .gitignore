@@ -6,3 +6,7 @@ haalp.csr
 haalp.cer
 *.pkg
 pkg-scripts/
+
+# Local tooling and reference docs
+.superpowers/
+docs/
