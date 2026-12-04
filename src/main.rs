@@ -3323,6 +3323,11 @@ fn main() {
         },
     };
 
+    // Build the paste keycode map here, on the main thread. The Text Input
+    // Sources API asserts it runs on the main queue (macOS 27+); the first
+    // call used to happen lazily on the paste thread and crashed the app.
+    let _ = get_paste_keycode();
+
     // Load auto-return preference
     if read_config_file("auto_return").map_or(false, |v| v == "1") {
         AUTO_RETURN.store(true, Ordering::SeqCst);
