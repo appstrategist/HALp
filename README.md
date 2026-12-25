@@ -32,7 +32,6 @@ Forked from [FnKey](https://github.com/evoleinik/fnkey) by [@evoleinik](https://
 - Microphone is only active while you hold the key (yellow macOS mic indicator confirms this)
 - Supports English and Spanish (toggle bilingual mode in the menu)
 - **Hold Shift** while recording to prevent auto-submit (when auto-Return is enabled)
-- Falls back to the **Option key** if Fn is not detected after 5 seconds
 
 ### AI Watcher
 
@@ -98,13 +97,20 @@ open /Applications/HALp.app
 
 On first launch (or any launch where a permission is missing), HALp shows an **onboarding wizard** that walks you through each required permission with buttons that trigger the native OS permission dialogs directly.
 
-HALp needs three macOS permissions:
+HALp needs three macOS permissions for voice-to-text:
 
 | Permission | Purpose |
 |------------|---------|
 | **Input Monitoring** | Detect only when you hold the Fn key |
 | **Microphone** | Record your voice while Fn is held |
-| **Accessibility** | Paste transcribed text, highlight the active text field, and monitor AI app window titles |
+| **Accessibility** | Paste transcribed text (and press Return), highlight the active text field, and read the AI app's Send/Stop button |
+
+Two more are optional and only used by the AI Watcher:
+
+| Permission | Purpose |
+|------------|---------|
+| **Automation (System Events)** | Read the AI app's window title for the window-title detector. macOS prompts the first time the watcher runs; denying it only disables that detector. |
+| **Full Disk Access** | Read the Notification Center database for the notification detector (see [Detection & permissions](#detection--permissions)) |
 
 You also need to **disable macOS Dictation**, which captures the Fn key and prevents HALp from activating. Go to **System Settings > Keyboard** and turn off Dictation.
 
@@ -186,7 +192,7 @@ NGINX
 EOF
 ```
 
-Keywords are sent as prompt hints to Whisper. They reload each recording session.
+Keywords are sent as prompt hints to Whisper. They are re-read for every recording, so edits apply immediately.
 
 ## Post-transcription corrections
 
@@ -200,7 +206,7 @@ kube control=kubectl
 EOF
 ```
 
-Corrections are applied after each transcription and reload every recording session.
+Corrections are plain, case-sensitive find/replace pairs applied in file order after each transcription. The file is re-read for every recording, so edits apply immediately.
 
 ## Detection & permissions
 
@@ -208,7 +214,8 @@ The AI Watcher's detectors need different things:
 
 - **Notifications** (best signal — covers background chats and ChatGPT) reads the macOS Notification Center database, which is protected by **Full Disk Access**. Grant it via **AI Watcher ▸ Grant Full Disk Access…** (or System Settings ▸ Privacy & Security ▸ Full Disk Access), then relaunch. Without it this detector stays idle and the others still work.
 - **Send/Stop button** uses the existing **Accessibility** permission.
-- **Network activity** and **window title** need no extra permission.
+- **Window title** asks System Events via AppleScript, so macOS prompts once for **Automation** permission (System Events). Denying it only disables this detector.
+- **Network activity** needs no extra permission.
 - **Browser** (web ChatGPT/Claude) needs the optional extension in [`browser-extension/`](browser-extension/) — load it unpacked in Chrome and register its native host (see that folder's README). Requires `python3`.
 
 HALp reads only metadata from each source (notification timestamps and app ids, per-process byte counts, AX button labels) — never your conversations.

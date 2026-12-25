@@ -21,7 +21,8 @@
         " " +
         (el.textContent || "")
       ).toLowerCase();
-      if (label.includes("stop")) return true;
+      // Whole word only: "Desktop" / "Get the desktop app" is not a Stop control.
+      if (/\bstop\b/.test(label)) return true;
     }
     return false;
   }

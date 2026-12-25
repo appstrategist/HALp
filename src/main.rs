@@ -124,15 +124,13 @@ const WHISPER_SAMPLE_RATE: u32 = 16000;
 
 struct AppState {
     audio_buffer: Arc<Mutex<Vec<f32>>>,
-    keywords: Vec<String>,
-    corrections: Vec<(String, String)>,
-    use_fn_key: AtomicBool,
     sample_rate: std::sync::atomic::AtomicU32,
     whisper_ctx: Arc<WhisperContext>,
 }
 
 static mut STATUS_ITEM: *mut Object = std::ptr::null_mut();
-static mut AUDIO_STREAM: Option<Stream> = None;
+// Whether a recording is in progress (drives the menu-bar icon).
+static RECORDING: AtomicBool = AtomicBool::new(false);
 static AUTO_RETURN: AtomicBool = AtomicBool::new(false);
 static mut AUTO_RETURN_ITEM: *mut Object = std::ptr::null_mut();
 
@@ -231,6 +229,27 @@ fn parse_corrections(content: &str) -> Vec<(String, String)> {
 fn load_corrections() -> Vec<(String, String)> {
     read_config_file("corrections")
         .map(|content| parse_corrections(&content))
+        .unwrap_or_default()
+}
+
+/// Apply corrections in file order: plain, case-sensitive substring replacement.
+fn apply_corrections(text: &str, corrections: &[(String, String)]) -> String {
+    corrections
+        .iter()
+        .fold(text.to_string(), |acc, (from, to)| acc.replace(from.as_str(), to.as_str()))
+}
+
+fn parse_keywords(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+fn load_keywords() -> Vec<String> {
+    read_config_file("keywords")
+        .map(|content| parse_keywords(&content))
         .unwrap_or_default()
 }
 
@@ -431,12 +450,27 @@ fn log_error(msg: &str) {
     eprintln!("[haalp] {}", msg);
 }
 
+/// The .app bundle the running executable lives in (`<X>.app/Contents/MacOS/haalp`),
+/// or None for a bare `cargo run` binary. Used instead of a hard-coded
+/// /Applications path so the app works from ~/Applications or a renamed bundle.
+fn app_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    Some(contents.parent()?.to_path_buf())
+}
+
 fn get_sound_path(name: &str) -> Option<std::path::PathBuf> {
-    // 1. Check bundled sounds in app bundle Resources
-    let bundle_path = std::path::Path::new("/Applications/HALp.app/Contents/Resources/sounds")
-        .join(format!("{}.wav", name));
-    if bundle_path.exists() {
-        return Some(bundle_path);
+    // 1. Check bundled sounds in the running app bundle's Resources
+    if let Some(bundle) = app_bundle_path() {
+        let bundle_path = bundle
+            .join("Contents/Resources/sounds")
+            .join(format!("{}.wav", name));
+        if bundle_path.exists() {
+            return Some(bundle_path);
+        }
     }
     // 2. Check sounds dir next to binary (dev mode)
     if let Ok(exe) = std::env::current_exe() {
@@ -600,32 +634,66 @@ fn notify_ai_complete(app: AiApp) {
     if WATCHER_DESKTOP.load(Ordering::SeqCst) {
         show_notification(&format!("{} is done", app.label()));
     }
+    // AppKit is main-thread-only and this runs on the watcher thread, so the
+    // status-item flash and dock bounce are dispatched to the main run loop.
     if WATCHER_FLASH.load(Ordering::SeqCst) {
-        // Flash menu bar icon: 🟢 for 5 seconds, then back to 🟠
-        unsafe {
-            if !STATUS_ITEM.is_null() {
-                let done_title = NSString::alloc(nil).init_str("🟢");
-                let button: id = msg_send![STATUS_ITEM as id, button];
-                let _: () = msg_send![button, setTitle: done_title];
-                let _: () = msg_send![done_title, release]; // setTitle keeps its own retain
-            }
-        }
-        thread::spawn(|| {
-            thread::sleep(Duration::from_secs(5));
-            unsafe {
-                if !STATUS_ITEM.is_null() {
-                    let orig_title = NSString::alloc(nil).init_str("🟠");
-                    let button: id = msg_send![STATUS_ITEM as id, button];
-                    let _: () = msg_send![button, setTitle: orig_title];
-                    let _: () = msg_send![orig_title, release];
-                }
-            }
-        });
+        run_on_main(sel!(statusFlashOn));
     }
     if WATCHER_BOUNCE.load(Ordering::SeqCst) {
-        unsafe {
-            let _: () = msg_send![NSApp(), requestUserAttention: 0_i64]; // NSInformationalRequest
+        run_on_main(sel!(bounceDock));
+    }
+}
+
+/// Invoke a zero-argument HALpMenuHandler selector on the main thread.
+fn run_on_main(selector: Sel) {
+    unsafe {
+        if MENU_HANDLER.is_null() {
+            return;
         }
+        let _: () = msg_send![
+            MENU_HANDLER as id,
+            performSelectorOnMainThread: selector
+            withObject: nil
+            waitUntilDone: false
+        ];
+    }
+}
+
+/// Set the menu-bar icon text. Main thread only.
+unsafe fn set_status_title(title: &str) {
+    if STATUS_ITEM.is_null() {
+        return;
+    }
+    let title_str = NSString::alloc(nil).init_str(title);
+    let button: id = msg_send![STATUS_ITEM as id, button];
+    let _: () = msg_send![button, setTitle: title_str];
+    let _: () = msg_send![title_str, release]; // setTitle keeps its own retain
+}
+
+/// Flash 🟢 for 5 seconds, then restore whatever the recording state calls for.
+extern "C" fn status_flash_on(_this: &Object, _cmd: Sel) {
+    unsafe {
+        set_status_title("🟢");
+        if !MENU_HANDLER.is_null() {
+            let _: () = msg_send![
+                MENU_HANDLER as id,
+                performSelector: sel!(statusFlashOff)
+                withObject: nil
+                afterDelay: 5.0_f64
+            ];
+        }
+    }
+}
+
+extern "C" fn status_flash_off(_this: &Object, _cmd: Sel) {
+    unsafe {
+        set_status_title(status_icon(RECORDING.load(Ordering::SeqCst)));
+    }
+}
+
+extern "C" fn bounce_dock(_this: &Object, _cmd: Sel) {
+    unsafe {
+        let _: () = msg_send![NSApp(), requestUserAttention: 0_i64]; // NSInformationalRequest
     }
 }
 
@@ -1253,9 +1321,12 @@ fn ax_format_label(role: &str, label: &str) -> Option<String> {
     Some(format!("{}:{}", r, l))
 }
 
-/// Whether a button label marks the "generating" stop control.
+/// Whether a button label marks the "generating" stop control. Matches the
+/// whole word only, so "Desktop" / "Get the desktop app" never counts as Stop.
 fn label_indicates_stop(label: &str) -> bool {
-    label.to_lowercase().contains("stop")
+    label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("stop"))
 }
 
 /// Next streaming-streak count for the network detector.
@@ -1816,7 +1887,10 @@ fn enhance_audio(samples: &[f32], sample_rate: u32) -> Vec<f32> {
         prev_x = x;
         prev_y = y;
     }
-    let peak = filtered.iter().map(|&s| s.abs()).fold(1.0_f32, f32::max);
+    // Fold from 0 so quiet signals are actually amplified (folding from 1.0 pinned
+    // the peak at >= 1 and made the gain branch unreachable). Guard against a
+    // flat signal so the gain stays finite.
+    let peak = filtered.iter().map(|&s| s.abs()).fold(0.0_f32, f32::max).max(1e-6);
     let target = 0.707_f32;
     let raw_gain = target / peak;
     let gain = raw_gain.min(4.0);
@@ -1883,6 +1957,9 @@ fn get_focused_element_frame() -> Option<(f64, f64, f64, f64)> {
         if system.is_null() {
             return None;
         }
+        // This runs inside the event-tap callback; an unresponsive focused app
+        // must not stall it (macOS disables a tap whose callback overruns).
+        AXUIElementSetMessagingTimeout(system, 0.25);
 
         let attr = cfstr("AXFocusedUIElement");
         let mut focused: *const c_void = std::ptr::null();
@@ -2008,10 +2085,16 @@ fn show_overlay(recording: bool) {
             if HIGHLIGHT_MODE.load(Ordering::SeqCst) {
                 // Try to highlight focused text field
                 if let Some((x, y, w, h)) = get_focused_element_frame() {
-                    // Convert screen coordinates (top-left origin) to NSWindow coords (bottom-left)
-                    let screen: id = msg_send![class!(NSScreen), mainScreen];
-                    let screen_frame: cocoa::foundation::NSRect = msg_send![screen, frame];
-                    let ns_y = screen_frame.size.height - y - h;
+                    // AX coordinates are global with a top-left origin on the
+                    // *primary* display (screens[0]); NSWindow coordinates are
+                    // global with a bottom-left origin on that same display. Flip
+                    // with the primary screen's height, not mainScreen (the screen
+                    // with the key window), or the overlay lands on the wrong spot
+                    // when the focused app is on a secondary monitor.
+                    let screens: id = msg_send![class!(NSScreen), screens];
+                    let primary: id = msg_send![screens, firstObject];
+                    let primary_frame: cocoa::foundation::NSRect = msg_send![primary, frame];
+                    let ns_y = primary_frame.size.height - y - h;
 
                     let padding = 3.0;
                     let frame = cocoa::foundation::NSRect::new(
@@ -2028,10 +2111,12 @@ fn show_overlay(recording: bool) {
             let screen_frame: cocoa::foundation::NSRect = msg_send![screen, frame];
             let dot_size = 20.0;
             let margin = 40.0;
+            // Offset by the screen's origin so the dot stays on the main screen
+            // when it is not the primary display.
             let frame = cocoa::foundation::NSRect::new(
                 cocoa::foundation::NSPoint::new(
-                    screen_frame.size.width - dot_size - margin,
-                    screen_frame.size.height - dot_size - margin,
+                    screen_frame.origin.x + screen_frame.size.width - dot_size - margin,
+                    screen_frame.origin.y + screen_frame.size.height - dot_size - margin,
                 ),
                 cocoa::foundation::NSSize::new(dot_size, dot_size),
             );
@@ -2237,9 +2322,19 @@ extern "C" fn poll_permissions(_this: &Object, _cmd: Sel) {
 }
 
 extern "C" fn relaunch_app(_this: &Object, _cmd: Sel, _sender: id) {
+    // Relaunch whatever is actually running (bundle or bare binary) rather than
+    // a fixed /Applications path, which simply quit the app when installed elsewhere.
+    let (script, target) = match app_bundle_path() {
+        Some(bundle) => ("sleep 0.5 && open -n \"$0\"", bundle),
+        None => match std::env::current_exe() {
+            Ok(exe) => ("sleep 0.5 && \"$0\" &", exe),
+            Err(_) => return,
+        },
+    };
     let _ = std::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 0.5 && open -n /Applications/HALp.app")
+        .arg(script)
+        .arg(target)
         .spawn();
     std::process::exit(0);
 }
@@ -2561,7 +2656,7 @@ fn any_permission_missing() -> bool {
     !has_input_monitoring_permission() || !has_microphone_permission() || !has_accessibility_permission()
 }
 
-fn init_audio_stream(state: &Arc<AppState>) {
+fn init_audio_stream(state: &Arc<AppState>) -> Option<Stream> {
     // Check microphone permission before accessing audio hardware.
     // CoreAudio can kill the process if mic permission is not granted.
     match mic_gate(get_microphone_auth_status()) {
@@ -2569,12 +2664,12 @@ fn init_audio_stream(state: &Arc<AppState>) {
             // Not determined — request access, which triggers the system dialog
             request_microphone_access();
             log_error("Microphone permission not yet determined — requesting access");
-            return;
+            return None;
         }
         MicGate::Denied => {
             // Restricted or denied
             log_error("Microphone permission denied — open System Settings to grant access");
-            return;
+            return None;
         }
         MicGate::Proceed => {}
     }
@@ -2618,72 +2713,93 @@ fn init_audio_stream(state: &Arc<AppState>) {
     }));
 
     match result {
-        Ok(stream) => unsafe { AUDIO_STREAM = stream; },
-        Err(_) => log_error("Audio stream init panicked — microphone permission may be missing"),
+        Ok(stream) => stream,
+        Err(_) => {
+            log_error("Audio stream init panicked — microphone permission may be missing");
+            None
+        }
     }
 }
 
-fn start_recording(state: &Arc<AppState>) {
-    SHIFT_BRAKE.store(false, Ordering::SeqCst);
-    {
-        let mut buffer = state.audio_buffer.lock().unwrap();
-        buffer.clear();
-    }
-
-    // Always create a fresh audio stream. This ensures we get a working
-    // stream even if microphone permission was granted after the previous
-    // stream was created (which would capture silence).
-    unsafe {
-        AUDIO_STREAM = None;
-    }
-    init_audio_stream(state);
-    unsafe {
-        if let Some(ref s) = AUDIO_STREAM {
-            let _ = s.play();
-        }
-    }
-
-    update_status_icon(true);
+enum RecorderCmd {
+    Start,
+    Stop,
 }
 
-fn stop_recording(state: &Arc<AppState>) {
-    unsafe {
-        if let Some(ref s) = AUDIO_STREAM {
-            let _ = s.pause();
-        }
-    }
+static RECORDER_TX: OnceLock<std::sync::mpsc::Sender<RecorderCmd>> = OnceLock::new();
 
-    update_status_icon(false);
-
-    let audio: Vec<f32> = {
-        let buf = state.audio_buffer.lock().unwrap();
-        buf.clone()
-    };
-
-    if audio.is_empty() {
-        return;
-    }
-
-    let sample_rate = state.sample_rate.load(Ordering::SeqCst);
-    let keywords = state.keywords.clone();
-    let whisper_ctx = Arc::clone(&state.whisper_ctx);
-
+/// Own the cpal stream on a dedicated thread. Opening an input device and
+/// building a stream can take hundreds of milliseconds; doing that inside the
+/// event-tap callback risked macOS disabling the tap for overrunning.
+fn start_recorder_thread(state: Arc<AppState>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = RECORDER_TX.set(tx);
     thread::spawn(move || {
-        match transcribe_local(&whisper_ctx, &audio, sample_rate, &keywords) {
-            Some(text) => {
-                if let Ok(mut clipboard) = Clipboard::new() {
-                    if clipboard.set_text(&text).is_ok() {
-                        thread::sleep(Duration::from_millis(100));
-                        paste_and_maybe_return();
+        let mut stream: Option<Stream> = None;
+        for cmd in rx {
+            match cmd {
+                RecorderCmd::Start => {
+                    state.audio_buffer.lock().unwrap().clear();
+                    // Always create a fresh audio stream. This ensures we get a
+                    // working stream even if microphone permission was granted
+                    // after the previous stream was created (which would capture
+                    // silence).
+                    drop(stream.take());
+                    stream = init_audio_stream(&state);
+                    if let Some(ref s) = stream {
+                        let _ = s.play();
                     }
                 }
-            }
-            None => {
-                // Empty transcription (silence, too short, or unclear speech) is a
-                // normal no-op, not an error — silently ignore it.
+                RecorderCmd::Stop => {
+                    if let Some(ref s) = stream {
+                        let _ = s.pause();
+                    }
+                    let audio: Vec<f32> = state.audio_buffer.lock().unwrap().clone();
+                    if audio.is_empty() {
+                        continue;
+                    }
+                    let sample_rate = state.sample_rate.load(Ordering::SeqCst);
+                    let whisper_ctx = Arc::clone(&state.whisper_ctx);
+                    thread::spawn(move || transcribe_and_paste(&whisper_ctx, &audio, sample_rate));
+                }
             }
         }
     });
+}
+
+fn transcribe_and_paste(ctx: &WhisperContext, audio: &[f32], sample_rate: u32) {
+    // Re-read keywords and corrections every recording so edits made via
+    // "Edit Keywords…" or the corrections file apply without a relaunch.
+    let keywords = load_keywords();
+    let corrections = load_corrections();
+    // Empty transcription (silence, too short, or unclear speech) is a normal
+    // no-op, not an error — silently ignore it.
+    let Some(text) = transcribe_local(ctx, audio, sample_rate, &keywords) else { return };
+    let text = apply_corrections(&text, &corrections);
+    if text.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut clipboard) = Clipboard::new() {
+        if clipboard.set_text(&text).is_ok() {
+            thread::sleep(Duration::from_millis(100));
+            paste_and_maybe_return();
+        }
+    }
+}
+
+fn start_recording() {
+    SHIFT_BRAKE.store(false, Ordering::SeqCst);
+    if let Some(tx) = RECORDER_TX.get() {
+        let _ = tx.send(RecorderCmd::Start);
+    }
+    update_status_icon(true);
+}
+
+fn stop_recording() {
+    if let Some(tx) = RECORDER_TX.get() {
+        let _ = tx.send(RecorderCmd::Stop);
+    }
+    update_status_icon(false);
 }
 
 // ============================================================================
@@ -2971,6 +3087,18 @@ fn register_menu_handler_class() {
             sel!(openFullDiskAccess:),
             open_full_disk_access as extern "C" fn(&Object, Sel, id),
         );
+        decl.add_method(
+            sel!(statusFlashOn),
+            status_flash_on as extern "C" fn(&Object, Sel),
+        );
+        decl.add_method(
+            sel!(statusFlashOff),
+            status_flash_off as extern "C" fn(&Object, Sel),
+        );
+        decl.add_method(
+            sel!(bounceDock),
+            bounce_dock as extern "C" fn(&Object, Sel),
+        );
     }
     decl.register();
 }
@@ -3125,40 +3253,54 @@ unsafe fn create_status_item() {
 }
 
 fn update_status_icon(recording: bool) {
+    RECORDING.store(recording, Ordering::SeqCst);
     unsafe {
-        if STATUS_ITEM.is_null() {
-            return;
-        }
-        let title = status_icon(recording);
-        let title_str = NSString::alloc(nil).init_str(title);
-        let button: id = msg_send![STATUS_ITEM as id, button];
-        let _: () = msg_send![button, setTitle: title_str];
+        set_status_title(status_icon(recording));
     }
     show_overlay(recording);
 }
 
-fn run_event_tap(state: Arc<AppState>) {
-    let state_for_callback = Arc::clone(&state);
-    let fn_detected = Arc::new(AtomicBool::new(false));
-    let was_pressed = Arc::new(AtomicBool::new(false));
+/// The event tap's mach port, kept so the callback can re-enable the tap after
+/// macOS disables it (kCGEventTapDisabledByTimeout / ByUserInput).
+static EVENT_TAP_PORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    let fn_detected_clone = Arc::clone(&fn_detected);
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventTapEnable(tap: *const c_void, enable: bool);
+}
+
+fn reenable_event_tap() {
+    let port = EVENT_TAP_PORT.load(Ordering::SeqCst);
+    if port != 0 {
+        unsafe { CGEventTapEnable(port as *const c_void, true) };
+    }
+}
+
+fn run_event_tap() {
+    let was_pressed = Arc::new(AtomicBool::new(false));
     let was_pressed_clone = Arc::clone(&was_pressed);
 
+    // Note: the TapDisabled* events are delivered regardless of the mask (and
+    // must not be put in it — their raw values overflow the mask bit shift).
     let tap = CGEventTap::new(
         CGEventTapLocation::HID,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::ListenOnly,
         vec![CGEventType::FlagsChanged],
-        move |_, _, event| {
-            let flags = event.get_flags().bits();
-            let use_fn = state_for_callback.use_fn_key.load(Ordering::SeqCst);
-            let key_pressed = key_pressed_from_flags(flags, use_fn);
-            let shift_pressed = flag_set(flags, SHIFT_KEY_FLAG);
-
-            if flag_set(flags, FN_KEY_FLAG) && !fn_detected_clone.load(Ordering::SeqCst) {
-                fn_detected_clone.store(true, Ordering::SeqCst);
+        move |_, event_type, event| {
+            if matches!(
+                event_type,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                // Without this the tap stays dead and Fn stops working until relaunch.
+                log_error("Event tap disabled by macOS — re-enabling");
+                reenable_event_tap();
+                return None;
             }
+
+            let flags = event.get_flags().bits();
+            let key_pressed = key_pressed_from_flags(flags, true);
+            let shift_pressed = flag_set(flags, SHIFT_KEY_FLAG);
 
             let prev_pressed = was_pressed_clone.load(Ordering::SeqCst);
 
@@ -3168,8 +3310,8 @@ fn run_event_tap(state: Arc<AppState>) {
             }
 
             match recording_transition(key_pressed, prev_pressed) {
-                RecordingTransition::Start => start_recording(&state_for_callback),
-                RecordingTransition::Stop => stop_recording(&state_for_callback),
+                RecordingTransition::Start => start_recording(),
+                RecordingTransition::Stop => stop_recording(),
                 RecordingTransition::None => {}
             }
 
@@ -3190,21 +3332,13 @@ fn run_event_tap(state: Arc<AppState>) {
             run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
             tap.enable();
             EVENT_TAP_REGISTERED.store(true, Ordering::SeqCst);
-
-            let state_fallback = Arc::clone(&state);
-            let fn_detected_fallback = Arc::clone(&fn_detected);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(5));
-                // Only fall back to Option key if the event tap itself failed to
-                // register (no Input Monitoring). If the tap is registered and Fn
-                // just hasn't been pressed yet, don't switch — the user will press it.
-                if !fn_detected_fallback.load(Ordering::SeqCst)
-                    && state_fallback.use_fn_key.load(Ordering::SeqCst)
-                    && !EVENT_TAP_REGISTERED.load(Ordering::SeqCst)
-                {
-                    state_fallback.use_fn_key.store(false, Ordering::SeqCst);
-                }
-            });
+            {
+                use core_foundation::base::TCFType;
+                EVENT_TAP_PORT.store(
+                    tap.mach_port.as_concrete_TypeRef() as usize,
+                    Ordering::SeqCst,
+                );
+            }
 
             _source_keepalive = Some(source);
             _tap_keepalive = Some(tap);
@@ -3262,11 +3396,20 @@ fn paste_with_cgevent() {
     }
 }
 
+const RETURN_KEYCODE: u16 = 36;
+
+/// Press Return the same way paste is posted (CGEvent under the existing
+/// Accessibility grant) rather than via osascript, which blocked without a
+/// timeout and triggered a separate, undocumented Automation permission prompt.
 fn press_return() {
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg("tell application \"System Events\" to key code 36")
-        .output();
+    if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+        if let Ok(key_down) = CGEvent::new_keyboard_event(source.clone(), RETURN_KEYCODE, true) {
+            if let Ok(key_up) = CGEvent::new_keyboard_event(source, RETURN_KEYCODE, false) {
+                key_down.post(CGEventTapLocation::HID);
+                key_up.post(CGEventTapLocation::HID);
+            }
+        }
+    }
 }
 
 fn paste_and_maybe_return() {
@@ -3387,17 +3530,6 @@ fn main() {
         }
     }
 
-    // Load custom keywords for transcription accuracy
-    let keywords = read_config_file("keywords")
-        .map(|content| {
-            content
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect()
-        })
-        .unwrap_or_default();
-
     // Load whisper model (takes a few seconds)
     let whisper_ctx = match load_whisper_model(&model_path) {
         Ok(ctx) => Arc::new(ctx),
@@ -3407,14 +3539,11 @@ fn main() {
         }
     };
 
+    // Keywords and corrections are re-read per recording (see transcribe_and_paste).
     ensure_corrections_file();
-    let corrections = load_corrections();
 
     let state = Arc::new(AppState {
         audio_buffer: Arc::new(Mutex::new(Vec::new())),
-        keywords,
-        corrections,
-        use_fn_key: AtomicBool::new(true),
         sample_rate: std::sync::atomic::AtomicU32::new(48000),
         whisper_ctx,
     });
@@ -3446,7 +3575,11 @@ fn main() {
     // Start AI Watcher background thread
     start_watcher_thread();
 
-    run_event_tap(state);
+    // The recorder thread owns the microphone stream; the event tap only sends it
+    // Start/Stop so the tap callback never blocks on audio-device setup.
+    start_recorder_thread(state);
+
+    run_event_tap();
 }
 
 #[cfg(test)]
@@ -3522,11 +3655,12 @@ mod tests {
 
     #[test]
     fn enhance_audio_normalizes_quiet_signal() {
-        // Very quiet signal should be amplified
+        // Very quiet signal should be amplified (gain is capped at 4x, so a
+        // 0.01-peak input should come out near 0.04 — well above the input peak).
         let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.01).collect();
         let out = enhance_audio(&input, 48000);
         let peak: f32 = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        assert!(peak > 0.01, "Quiet signal should be amplified, peak = {}", peak);
+        assert!(peak > 0.03, "Quiet signal should be amplified ~4x, peak = {}", peak);
     }
 
     #[test]
@@ -4278,6 +4412,44 @@ mod tests {
         assert!(label_indicates_stop("STOP"));
         assert!(!label_indicates_stop("Send"));
         assert!(!label_indicates_stop(""));
+        // Whole-word only: "Desktop" must not read as a Stop control.
+        assert!(!label_indicates_stop("Button:Open in desktop app"));
+        assert!(!label_indicates_stop("Download for Desktop"));
+        assert!(!label_indicates_stop("Stopwatch"));
+    }
+
+    #[test]
+    fn apply_corrections_replaces_in_order() {
+        let c = vec![
+            ("Halp".to_string(), "HALp".to_string()),
+            ("kube control".to_string(), "kubectl".to_string()),
+        ];
+        assert_eq!(apply_corrections("run Halp with kube control", &c), "run HALp with kubectl");
+        assert_eq!(apply_corrections("untouched", &c), "untouched");
+        assert_eq!(apply_corrections("anything", &[]), "anything");
+    }
+
+    #[test]
+    fn parse_keywords_skips_comments_and_blanks() {
+        let out = parse_keywords("# vocab\n\n Anthropic \nClaude\n   # note\n");
+        assert_eq!(out, vec!["Anthropic".to_string(), "Claude".to_string()]);
+        assert!(parse_keywords("").is_empty());
+    }
+
+    #[test]
+    fn load_keywords_reads_from_config() {
+        with_temp_home(|home| {
+            let dir = home.join(".config").join("haalp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keywords"), "Kubernetes\nNGINX\n").unwrap();
+            assert_eq!(load_keywords(), vec!["Kubernetes".to_string(), "NGINX".to_string()]);
+        });
+    }
+
+    #[test]
+    fn app_bundle_path_is_none_for_bare_test_binary() {
+        // The test binary lives in target/debug/deps, not <X>.app/Contents/MacOS.
+        assert!(app_bundle_path().is_none());
     }
 
     #[test]
